@@ -10,7 +10,7 @@
  * the session lifecycle.
  */
 
-import { CODEX_FULL_ACCESS, codexModes } from './codex.js'
+import { CODEX_FULL_ACCESS, codexModes, type CodexApprovalMode } from './codex.js'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -61,7 +61,9 @@ export type CommandDeps = {
   /** Record that a command ran, so the agent learns what happened while it was blind. */
   recordCommand(name: string, args: string): void
   permissionMode(): string
-  setPermissionMode(mode: string): void
+  setPermissionMode(mode: string, approvalMode?: CodexApprovalMode): void
+  approvalMode(): CodexApprovalMode
+  setApprovalMode(mode: CodexApprovalMode): void
   /** How much of the work is shown alongside the answer. */
   verbose(): 'full' | 'balanced' | 'off'
   setVerbose(level: 'full' | 'balanced' | 'off'): void
@@ -308,6 +310,36 @@ function uptimeWords(): string {
 
 // ------------------------------------------------------------------- commands
 
+async function chooseCodexApproval(arg: string | undefined, deps: CommandDeps): Promise<void> {
+  if (!deps.senderIsOwner()) {
+    await deps.reply('只有主人能切换审核模式。')
+    return
+  }
+  const modes = [
+    { value: 'manual', label: '手动审核', desc: '收到审批请求时发 QQ 确认卡' },
+    { value: 'auto', label: '自动审核', desc: '由 Codex 审核审批请求' },
+    { value: 'allow', label: '一律允许', desc: '直接通过审批，包括命令申请越过沙箱' },
+  ] as const
+  const choices = modes.filter(mode => mode.value !== 'allow' || deps.where() === 'private')
+  let chosen = choices.find(mode => mode.value === arg?.toLowerCase())
+  if (arg && !chosen) {
+    await deps.reply(`可选审核模式为 ${choices.map(mode => `\`${mode.value}\``).join('、')}。`)
+    return
+  }
+  if (!arg) {
+    const idx = await deps.askChoice(choices.map(mode => mode.label), style => [
+      `**审核模式**（当前 \`${deps.approvalMode()}\`）`,
+      '',
+      ...choices.map(({ label, desc }, i) => `${style === 'letters' ? `${'ABC'[i]} ` : '- '}${label} · ${desc}`),
+    ].join('\n'))
+    chosen = choices[idx]
+  }
+  if (!chosen) return
+  deps.setApprovalMode(chosen.value)
+  deps.noteToAgent(`下一轮起的 Codex 审核模式为 ${chosen.value}。`)
+  await deps.reply(`审核模式已切到 \`${chosen.value}\`，下一轮生效。`)
+}
+
 register(
   {
     name: 'help',
@@ -492,13 +524,16 @@ register(
   {
     name: 'mode',
     aliases: ['perm'],
-    usage: '/mode [模式]',
-    summary: '不带参数则列出权限模式',
+    usage: '/mode [模式|approval]',
+    summary: '选择沙箱模式或 Codex 审核方式',
     async run(arg, deps) {
+      const approval = /^approval(?:\s+(.*))?$/i.exec(arg)
+      if (deps.backend === 'codex' && approval) return chooseCodexApproval(approval[1], deps)
+
       const q = await requireQuery(deps)
       if (!q) return
 
-      const modes = deps.backend === 'codex' ? codexModes(deps.where() === 'group') : [
+      const modes = deps.backend === 'codex' ? codexModes() : [
         { value: 'auto', label: 'auto 智能判断', desc: '分类器放行常规操作，只对有风险的问你' },
         { value: 'default', label: 'default 每步都问', desc: '任何写入和命令都要批准' },
         { value: 'acceptEdits', label: 'acceptEdits 改文件免批', desc: '文件编辑自动通过，命令仍要批' },
@@ -510,13 +545,23 @@ register(
       if (deps.backend === 'claude' && deps.where() === 'private') {
         modes.push({ value: 'bypassPermissions', label: 'bypass 危险全开', desc: '所有工具调用不经审批直接执行' })
       }
+      if (deps.backend === 'codex' && deps.where() === 'private' && deps.senderIsOwner()) {
+        modes.push({ value: 'bypass', label: '超级放宽', desc: '完整访问并直接通过审批' })
+      }
 
       const apply = async (value: string) => {
         try {
-          await q.setPermissionMode(value)
-          deps.setPermissionMode(value)
-          deps.noteToAgent(`权限模式已切换为 ${value}，工具调用被批准或拦截的方式随之改变。`)
-          await deps.reply(`权限模式已切到 \`${value}\``)
+          const bypass = value === 'bypass'
+          const sandbox = bypass ? CODEX_FULL_ACCESS : value
+          await q.setPermissionMode(sandbox)
+          deps.setPermissionMode(sandbox, bypass ? 'allow' : undefined)
+          if (bypass) {
+            deps.noteToAgent('下一轮起使用 Codex 完整访问和 allow 审核模式。')
+            await deps.reply('已选择超级放宽，下一轮使用完整访问和一律允许。')
+          } else {
+            deps.noteToAgent(`权限模式已切换为 ${value}，工具调用被批准或拦截的方式随之改变。`)
+            await deps.reply(`权限模式已切到 \`${value}\``)
+          }
         } catch (err) {
           await deps.reply(`切换失败：${err}`)
         }
@@ -545,6 +590,7 @@ register(
           lines.push('')
         }
         lines.push('点按钮切换')
+        if (deps.backend === 'codex') lines.push(`审核模式为 \`${deps.approvalMode()}\`，用 \`/mode approval\` 切换。`)
         return lines.join('\n')
       })
       if (idx < 0) return
@@ -720,6 +766,7 @@ register(
           `工作目录：\`${deps.workdir()}\``,
           `会话：\`${deps.sessionId() ?? '(新会话)'}\``,
           `权限模式：\`${deps.permissionMode()}\``,
+          ...(deps.backend === 'codex' ? [`审核模式：\`${deps.approvalMode()}\``] : []),
           `白名单：${c.allowed} 人`,
           `待审批：${c.approvals}　待回答：${c.questions}`,
         ].join('\n'),

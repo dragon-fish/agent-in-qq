@@ -11,7 +11,7 @@
  */
 
 import { createSdkMcpServer, listSessions, query, tool, type SDKUserMessage as ClaudeUserMessage } from '@anthropic-ai/claude-agent-sdk'
-import { checkCodex, CodexSession, initialCodexMode, listCodexSessions } from './codex.js'
+import { checkCodex, CodexSession, initialCodexApprovalMode, initialCodexMode, listCodexSessions, type CodexApprovalMode } from './codex.js'
 import { z } from 'zod'
 import { buildHead, dispatch, panelEntries, type CommandDeps } from './commands.js'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -486,6 +486,7 @@ class Conversation {
    */
   workdir: string
   permissionMode: string
+  approvalMode: CodexApprovalMode
   traceLevel: TraceLevel
   /** Groups only: the owner's name for it from /group name set, which outranks QQ's; or null. */
   name: string | null
@@ -653,6 +654,7 @@ class Conversation {
     this.permissionMode = BACKEND === 'codex'
       ? initialCodexMode(Boolean(group), saved.permission_mode, process.env.QQ_PERMISSION_MODE)
       : group && mode === 'bypassPermissions' ? 'auto' : mode
+    this.approvalMode = initialCodexApprovalMode(Boolean(group), saved.approval_mode)
     this.traceLevel = saved.trace_level ?? (group ? 'off' : 'full')
     this.name = saved.name ?? null
     this.qqName = saved.qq_name ?? null
@@ -723,9 +725,19 @@ class Conversation {
     patchConversationState(this.key, { workdir: path })
   }
 
-  setPermissionMode(mode: string): void {
+  setPermissionMode(mode: string, approvalMode?: CodexApprovalMode): void {
     this.permissionMode = mode
-    patchConversationState(this.key, { permission_mode: mode })
+    const patch: ConversationState = { permission_mode: mode }
+    if (approvalMode !== undefined) {
+      this.approvalMode = initialCodexApprovalMode(this.key !== PRIVATE_KEY, approvalMode)
+      patch.approval_mode = this.approvalMode
+    }
+    patchConversationState(this.key, patch)
+  }
+
+  setApprovalMode(mode: CodexApprovalMode): void {
+    this.approvalMode = initialCodexApprovalMode(this.key !== PRIVATE_KEY, mode)
+    patchConversationState(this.key, { approval_mode: this.approvalMode })
   }
 
   setTraceLevel(level: TraceLevel): void {
@@ -1915,6 +1927,7 @@ type ConversationState = {
   session_id?: string | null
   workdir?: string
   permission_mode?: string
+  approval_mode?: CodexApprovalMode
   trace_level?: TraceLevel
   /** Groups only: the owner's override, set with /group name set. */
   name?: string | null
@@ -1969,8 +1982,8 @@ function patchState(patch: BridgeState): void {
 function loadConversationState(key: string): ConversationState {
   const state = loadState()
   if (key !== PRIVATE_KEY) return state.conversations?.[key] ?? {}
-  const { session_id, workdir, permission_mode, trace_level } = state
-  return { session_id, workdir, permission_mode, trace_level }
+  const { session_id, workdir, permission_mode, approval_mode, trace_level } = state
+  return { session_id, workdir, permission_mode, approval_mode, trace_level }
 }
 
 function patchConversationState(key: string, patch: ConversationState): void {
@@ -2040,7 +2053,9 @@ function commandDeps(conv: Conversation, origin: CommandOrigin): CommandDeps {
     noteToAgent: text => noteToAgent(conv, text),
     recordCommand: (name, args) => recordCommand(conv, name, args),
     permissionMode: () => conv.permissionMode,
-    setPermissionMode: mode => conv.setPermissionMode(mode),
+    setPermissionMode: (mode, approvalMode) => conv.setPermissionMode(mode, approvalMode),
+    approvalMode: () => conv.approvalMode,
+    setApprovalMode: mode => conv.setApprovalMode(mode),
     verbose: () => conv.traceLevel,
     setVerbose: level => conv.setTraceLevel(level),
     counts: () => ({
@@ -2845,6 +2860,7 @@ function openCodexSession(conv: Conversation, resume: string | null) {
     instructions: OPERATOR_CONTEXT,
     mode: conv.permissionMode,
     groupChat: groupOf(conv) !== null,
+    approvalMode: () => conv.approvalMode,
     tools: conv.tools.tools,
     approve: (name, input) => askApproval(conv, name, input),
     cancelInteraction: () => {

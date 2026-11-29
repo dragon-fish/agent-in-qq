@@ -139,6 +139,7 @@ type CodexOptions = {
   instructions: string
   mode: string
   groupChat: boolean
+  approvalMode(): CodexApprovalMode
   tools: Tool[]
   approve(name: string, input: Record<string, unknown>): Promise<boolean>
   cancelInteraction(): void
@@ -148,6 +149,7 @@ type ActiveTurn = {
   inputs: string[]
   id?: string
   compact: boolean
+  approvalMode: CodexApprovalMode
   pendingSteers: Set<string>
   steering: boolean
   steerRejected: boolean
@@ -161,21 +163,29 @@ type ContextUsage = { model: string; totalTokens: number; maxTokens: number; per
 export const CODEX_DEFAULT_MODE = 'workspace-write'
 export const CODEX_FULL_ACCESS = 'danger-full-access'
 
-export function codexModes(groupChat: boolean) {
+export type CodexApprovalMode = 'manual' | 'auto' | 'allow'
+
+export function initialCodexApprovalMode(groupChat: boolean, saved?: string): CodexApprovalMode {
+  if (saved === 'manual' || (!groupChat && saved === 'allow')) return saved
+  return 'auto'
+}
+
+function approvalOptions(mode: CodexApprovalMode) {
+  return { approvalPolicy: 'on-request', approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user' }
+}
+
+export function codexModes() {
   return [
-    { value: 'read-only', label: '只读', desc: '只读沙箱，额外权限需审批' },
-    {
-      value: CODEX_DEFAULT_MODE, label: '工作区可写',
-      desc: groupChat ? '工作区外写入及网络访问由 Codex 自动审批' : '工作区外写入及网络访问需审批',
-    },
-    { value: CODEX_FULL_ACCESS, label: '完整访问', desc: '按本机账号权限运行，Codex 按需请求审批' },
+    { value: 'read-only', label: '只读', desc: '只读沙箱' },
+    { value: CODEX_DEFAULT_MODE, label: '工作区可写', desc: '允许写入当前工作区' },
+    { value: CODEX_FULL_ACCESS, label: '完整访问', desc: '按本机账号权限运行' },
   ]
 }
 
 export function initialCodexMode(groupChat: boolean, savedMode?: string, envMode?: string) {
   // Group full access requires an explicit choice for that conversation.
   const mode = savedMode ?? (groupChat && envMode === CODEX_FULL_ACCESS ? undefined : envMode)
-  return codexModes(groupChat).find(option => option.value === mode)?.value ?? CODEX_DEFAULT_MODE
+  return codexModes().find(option => option.value === mode)?.value ?? CODEX_DEFAULT_MODE
 }
 
 function sandboxPolicy(mode: string) {
@@ -347,8 +357,8 @@ export class CodexSession implements AsyncIterable<Frame> {
     this.emit({ type: 'stream_event', event })
   }
 
-  private get approvalsReviewer() {
-    return this.options.groupChat && this.mode === CODEX_DEFAULT_MODE ? 'auto_review' : 'user'
+  private get approvalMode() {
+    return initialCodexApprovalMode(this.options.groupChat, this.options.approvalMode())
   }
 
   private async run() {
@@ -356,8 +366,7 @@ export class CodexSession implements AsyncIterable<Frame> {
     const params = {
       cwd: this.options.cwd,
       sandbox: this.mode,
-      approvalPolicy: 'on-request',
-      approvalsReviewer: this.approvalsReviewer,
+      ...approvalOptions(this.approvalMode),
       developerInstructions: this.options.instructions,
     }
     const resume = this.options.resume
@@ -401,7 +410,8 @@ export class CodexSession implements AsyncIterable<Frame> {
     let markStarted!: () => void
     const started = new Promise<void>(resolve => { markStarted = resolve })
     const active: ActiveTurn = {
-      inputs: [message.uuid], compact, pendingSteers: new Set(), steering: false, steerRejected: false,
+      inputs: [message.uuid], compact, approvalMode: this.approvalMode,
+      pendingSteers: new Set(), steering: false, steerRejected: false,
       started, markStarted, finish,
     }
     this.active = active
@@ -414,8 +424,7 @@ export class CodexSession implements AsyncIterable<Frame> {
           threadId: this.threadId,
           input: inputFor(message),
           model: this.model,
-          approvalPolicy: 'on-request',
-          approvalsReviewer: this.approvalsReviewer,
+          ...approvalOptions(active.approvalMode),
           sandboxPolicy: sandboxPolicy(this.mode),
         })
         if (this.active === active) {
@@ -535,6 +544,10 @@ export class CodexSession implements AsyncIterable<Frame> {
     this.emit({ type: 'agent_tool_result', id: item.id, output })
   }
 
+  private async approve(active: ActiveTurn, name: string, input: Record<string, unknown>): Promise<boolean> {
+    return active.approvalMode === 'allow' || await this.options.approve(name, input)
+  }
+
   private async serverRequest(method: string, params: Frame): Promise<unknown> {
     const active = this.active
     if (!active || params.threadId !== this.threadId || (active.id && active.id !== params.turnId)) {
@@ -542,15 +555,15 @@ export class CodexSession implements AsyncIterable<Frame> {
     }
     switch (method) {
       case 'item/commandExecution/requestApproval':
-        return { decision: await this.options.approve('Bash', {
+        return { decision: await this.approve(active, 'Bash', {
           command: params.command, cwd: params.cwd, reason: params.reason, network: params.networkApprovalContext,
         }) ? 'accept' : 'decline' }
       case 'item/fileChange/requestApproval':
-        return { decision: await this.options.approve('Edit', {
+        return { decision: await this.approve(active, 'Edit', {
           changes: this.toolsInProgress.get(params.itemId)?.input.changes, reason: params.reason, grantRoot: params.grantRoot,
         }) ? 'accept' : 'decline' }
       case 'item/permissions/requestApproval': {
-        const allowed = await this.options.approve('Permissions', {
+        const allowed = await this.approve(active, 'Permissions', {
           cwd: params.cwd, reason: params.reason, permissions: params.permissions,
         })
         return { permissions: allowed ? params.permissions : {}, scope: 'turn' }
@@ -562,6 +575,13 @@ export class CodexSession implements AsyncIterable<Frame> {
         for (const question of params.questions) {
           if (this.active !== active) break
           if (question.isSecret || !question.options || question.options.length < 2) continue
+          // Codex can also carry MCP tool approvals through the older user-input protocol.
+          if (active.approvalMode === 'allow' && typeof question.id === 'string'
+            && question.id.startsWith('mcp_tool_call_approval_')
+            && question.options.some((option: Frame) => option.label === 'Allow')) {
+            answers[question.id] = { answers: ['Allow'] }
+            continue
+          }
           const { contentItems } = await this.callTool('qq_ask', {
             question: question.question,
             details: question.options.map((option: Frame) => `- ${option.label}：${option.description}`).join('\n'),
@@ -589,7 +609,7 @@ export class CodexSession implements AsyncIterable<Frame> {
         const args = JSON.stringify(meta.tool_params ?? {}, (key, value) =>
           /(?:authorization|cookie|credential|password|secret|token|api[_-]?key)/i.test(key) ? '[redacted]' : value,
         )
-        const allowed = await this.options.approve(`mcp__${params.serverName}__${meta.tool_name}`, {
+        const allowed = await this.approve(active, `mcp__${params.serverName}__${meta.tool_name}`, {
           server: params.serverName, tool: meta.tool_name, arguments: JSON.parse(args),
         })
         if (this.active !== active) return { action: 'cancel', content: null }
