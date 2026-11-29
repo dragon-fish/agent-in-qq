@@ -580,8 +580,21 @@ export class CodexSession implements AsyncIterable<Frame> {
         }
         return { answers }
       }
-      case 'mcpServer/elicitation/request':
-        return { action: 'decline', content: null }
+      case 'mcpServer/elicitation/request': {
+        const meta = params._meta
+        if (params.mode !== 'form' || meta?.codex_approval_kind !== 'mcp_tool_call'
+          || typeof params.serverName !== 'string' || typeof meta.tool_name !== 'string') {
+          return { action: 'decline', content: null }
+        }
+        const args = JSON.stringify(meta.tool_params ?? {}, (key, value) =>
+          /(?:authorization|cookie|credential|password|secret|token|api[_-]?key)/i.test(key) ? '[redacted]' : value,
+        )
+        const allowed = await this.options.approve(`mcp__${params.serverName}__${meta.tool_name}`, {
+          server: params.serverName, tool: meta.tool_name, arguments: JSON.parse(args),
+        })
+        if (this.active !== active) return { action: 'cancel', content: null }
+        return allowed ? { action: 'accept', content: {} } : { action: 'decline', content: null }
+      }
       default:
         throw new Error(`Unsupported Codex server request: ${method}`)
     }
