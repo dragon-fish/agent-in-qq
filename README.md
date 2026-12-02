@@ -345,8 +345,10 @@ qq-notify --from "出图" "对比图如下" MEDIA:./board.png   # 单独一行 M
 
 按 URL 路径拼出来的自动生成参考都在 `autogen/api/` 下，比人工撰写的章节齐全。
 
-官方还有个 markdown 文档源仓库 <https://github.com/tencent-connect/bot-docs>，克隆下来本地 grep
-比 GitHub 代码搜索可靠（后者对它没有索引）。但它停更于 2025-04，指令面板、流式消息都不在里面。
+要 grep 就用第三方镜像 <https://github.com/koishi-shangxue-plugins/koishi-plugin-adapter-qq-crack-qqwiki>：
+每天从线上 wiki 爬一次存成 markdown，按中文目录组织（`服务端接口/消息收发/…`），指令面板、流式消息都在。
+`git clone --depth 1` 后本地 grep，提交历史就是官方每次改了什么。官方自己的源仓库
+`tencent-connect/bot-docs` 停更于 2025-04，别用。
 
 **文档并不全，尤其是错误码。** 流式消息那页只列了 `40007` / `50001` / `50002`，而实际会收到：
 
