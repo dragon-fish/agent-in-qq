@@ -78,8 +78,11 @@ $watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(5) -Repetit
 
 # ExecutionTimeLimit defaults to 72 hours, after which the task is killed.
 # IgnoreNew keeps the minutely watchdog from stacking launchers while one waits on bun.
+# Priority defaults to 7 (BELOW_NORMAL, inherited by bun and the claude child). At that level
+# the claude child stops running once the display turns off and replies stall until the screen
+# wakes. Keep it at 5 (Normal).
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
-  -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+  -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority 5
 
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 

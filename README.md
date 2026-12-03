@@ -196,6 +196,14 @@ pwsh service/install.ps1
 任务有两个触发器：登录时启动，外加从安装时刻起每分钟一次的看门狗。后者不能挂在登录触发器上——挂在
 上面的重复要等**下一次登录**才开始计时，装完不重启的话看门狗等于不存在。
 
+任务优先级设为 5（Normal）。计划任务默认是 7，bun 和 claude 子进程会以 BELOW_NORMAL 运行，
+显示器一熄灭 claude 子进程就不再执行：消息照常进到 bridge，但要等屏幕点亮才回复。用旧版脚本装过的，
+重跑 `install.ps1`，或就地改掉（重启 bridge 后生效）：
+
+```powershell
+$t = Get-ScheduledTask claude-in-qq; $t.Settings.Priority = 5; Set-ScheduledTask -InputObject $t
+```
+
 日常操作：
 
 ```powershell
