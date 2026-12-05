@@ -21,6 +21,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { History } from './history.js'
 import { nativePath } from './paths.js'
+import { RestartController, restartMessage, restartSupervisor } from './restart.js'
 import { advanceFence, openFence, closeFence, type MarkdownFence } from './markdown.js'
 import { rotationDue } from './stream-policy.js'
 import {
@@ -1149,11 +1150,39 @@ const HISTORY_CAVEAT =
 
 // ---------------------------------------------------------------- qq_ask tool
 
+const restarts = new RestartController({
+  supervisor: restartSupervisor,
+  saveRemark: remark => appendFileSync(WAKE_FILE, `\n\n## 重启附言\n\n${remark}\n`),
+  shutdown: () => { void shutdown('/restart') },
+})
+
 function qqToolsFor(conv: Conversation) {
   return {
     name: 'qq',
     version: '0.1.0',
     tools: [
+      tool(
+        'qq_restart',
+        'Restart this bridge through its existing system supervisor (launchd or Windows scheduled task). ' +
+          'Owner private chat only; refused without a supervisor. Call as your final tool after explaining ' +
+          'the change and handover. Returns the one pending restart; repeated calls do not change it. ' +
+          'Use this instead of scheduling OS commands. Other conversations are also interrupted.',
+        {
+          delay_seconds: z.number().int().min(0).max(300).optional().describe('Seconds before exit, default 15'),
+          remark: z.string().optional().describe('Handover saved to wake.md for the resumed private agent'),
+        },
+        async ({ delay_seconds, remark }) => {
+          try {
+            const origin = conv.chain.origin
+            const ownerPrivate = conv.key === PRIVATE_KEY && !conv.silent() &&
+              (!origin || (origin.where === '私聊' && isOwner(origin.speaker.openid)))
+            const plan = await restarts.request(ownerPrivate, delay_seconds ?? 15, remark ?? '')
+            return { content: [{ type: 'text' as const, text: restartMessage(plan) }] }
+          } catch (err) {
+            return { content: [{ type: 'text' as const, text: String(err) }], isError: true }
+          }
+        },
+      ),
       tool(
         'qq_ask',
         'Ask the operator a multiple-choice question and wait for their answer. Renders the ' +
@@ -2072,13 +2101,8 @@ function commandDeps(conv: Conversation, origin: CommandOrigin): CommandDeps {
       approvals: pendingApprovals.size,
       questions: pendingQuestions.size,
     }),
-    supervisor: () => {
-      const s = process.env.CLAUDE_IN_QQ_SUPERVISOR
-      return s === 'launchd' || s === 'schtasks' ? s : null
-    },
-    restartProcess: remark => {
-      if (remark) appendFileSync(WAKE_FILE, `\n\n## 操作者附言（随 /restart 发送）\n\n${remark}\n`)
-      void shutdown('/restart')
+    restartProcess: async (delaySeconds, remark, acknowledge) => {
+      await restarts.request(conv.key === PRIVATE_KEY && isOwner(origin.sender), delaySeconds, remark, acknowledge)
     },
     senderIsOwner: () => isOwner(origin.sender),
     where: () => (groupOf(conv) ? 'group' : 'private'),
@@ -3562,7 +3586,7 @@ function deliverWakeNote(conv: Conversation): void {
       conv,
       `<system-reminder>\n这是 \`${WAKE_FILE}\` 里的唤醒便条（最后写入于 ${spokenGap(Date.now() - writtenAt)}前），` +
         'bridge 重启后自动投递；操作者已收到「自动唤醒」的通知和便条开头。' +
-        '没有标题的部分是你重启前写给自己的交接；「操作者附言」是操作者重启时附上的话，以附言为准。' +
+        '没有标题的部分是你重启前写给自己的交接；「操作者附言」或「重启附言」是重启请求携带的交接信息。' +
         '文件已清空、原文另存为 `wake.md.last`，不会再触发。按便条继续，做完照常汇报；若情况和便条描述的对不上，先说清楚再动手。' +
         '\n</system-reminder>\n\n' +
         note,

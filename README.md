@@ -29,7 +29,9 @@ Codex 的凭据和启动方式见[配置第二个 Codex bot](#配置第二个-co
 - **斜杠指令**：`/ping` `/help` `/stop` `/clear` `/compact` `/context` `/usage` `/model` `/mode` `/verbose` `/resume` `/cwd` `/status` `/version` `/op` `/nick` `/group` `/restart`。
   `/ping` 空闲时回复 `pong`；有发送流时结束旧流并回复 `re-streaming`，后续输出走新流，模型任务继续。
   `/ping 任意参数` 在没有发送流时，还会完整重发最近一条已完成的正文（不含思考和工具日志，按对话缓存，重启后清空）。
-  `/restart`（别名 `/reload`）立即重启进程、加载新代码，只在以服务方式运行时可用（launchd 或 Windows 计划任务）。
+  `/restart [--delay 秒数] [附言]`（别名 `/reload`）重启进程、加载新代码，默认立即，延迟允许 0–300 的整数秒。只限主人私聊，并且必须以服务方式运行（launchd 或 Windows 计划任务）。
+  agent 可调用 `qq_restart`，`delay_seconds` 默认 15 秒，`remark` 为唤醒附言，同样检查主人私聊与系统托管。全进程只保留一个待执行重启，重复请求不改变时间或附言；计时器随进程结束而消失，不创建额外系统任务。
+  Codex 的动态工具随会话创建保存：此前创建的旧会话不会自动获得新工具；需要使用时由主人 `/clear` 新建会话。已包含工具的会话可正常恢复。
   `/restart 附言` 会把附言写进唤醒便条 `wake.md`：新进程起来后若该文件非空，就把内容交给私聊里的 agent 自动接续并
   通知你，随后清空文件，原文留在 `wake.md.last`。agent 自己重启前也会往里写交接。
   `/restart`、`/resume` 是进程级命令，只能在私聊里用；`/group` 只能在群里用；其余命令作用于发出它的那个对话。
