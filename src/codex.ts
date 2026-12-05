@@ -477,7 +477,9 @@ export class CodexSession implements AsyncIterable<Frame> {
         break
       case 'item/started':
         if (params.item.type === 'userMessage') this.takeUserMessage(active, params.item)
-        else this.startTool(params.item)
+        else if (params.item.type === 'agentMessage') {
+          this.emit({ type: 'agent_message_start', phase: params.item.phase })
+        } else this.startTool(params.item)
         break
       case 'item/completed':
         if (params.item.type === 'userMessage') this.takeUserMessage(active, params.item)

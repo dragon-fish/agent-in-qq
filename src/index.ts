@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url'
 import { History } from './history.js'
 import { nativePath } from './paths.js'
 import { advanceFence, openFence, closeFence, type MarkdownFence } from './markdown.js'
+import { rotationDue } from './stream-policy.js'
 import {
   attachmentsBlock,
   BOT_ROUND_LIMIT,
@@ -83,6 +84,7 @@ import {
   sendToGroup,
   sendToQQ,
   STATE_DIR,
+  STREAM_SETTINGS,
   syncCommandPanel,
   onBeforeSend,
   uploadInlineImage,
@@ -2326,6 +2328,16 @@ class LineStreamer {
   private finished = false
   private buffer = ''
   private stream: StreamHandle | null = null
+  /** Fence state of successfully delivered text, independent of queued prose. */
+  private sentFence: MarkdownFence | null = null
+  private sentLine = ''
+  /** Resets when the transport rolls or reopens, not just for a new producer. */
+  openedAt: number | null = null
+  private proseTail = ''
+
+  get atParagraphEnd(): boolean {
+    return this.channel === 'prose' && this.proseFence === null && this.proseTail === '\n\n'
+  }
   /** Text that missed the stream and has to go out as an ordinary message. */
   private overflow = ''
   private channel: Channel = 'prose'
@@ -2345,12 +2357,17 @@ class LineStreamer {
   private pendingBlank = ''
 
   constructor(
-    private readonly open: () => StreamHandle,
+    private readonly openTransport: () => StreamHandle,
     /** The markdown line showing an image in place, or null when it must go as an attachment. */
     private readonly inlineImage: (path: string) => Promise<string | null>,
     private readonly sendMedia: (path: string) => Promise<void>,
     private readonly sendText: (text: string) => Promise<void>,
   ) {}
+
+  private open(): StreamHandle {
+    this.openedAt = Date.now()
+    return this.openTransport()
+  }
 
   /**
    * Whether `buffer` starts at the beginning of a line, and so might still turn
@@ -2361,7 +2378,10 @@ class LineStreamer {
   async push(delta: string, channel: Channel = 'prose'): Promise<void> {
     if (this.finished) log(`streamer #${this.id} push after finish (${channel}): ${JSON.stringify(delta.slice(0, 80))}`)
     if (channel !== this.channel) await this.switchTo(channel)
-    if (this.channel === 'prose') this.trackFenceLines(delta)
+    if (this.channel === 'prose') {
+      this.trackFenceLines(delta)
+      this.proseTail = (this.proseTail + delta).slice(-2)
+    }
     this.buffer += delta
 
     const cut = this.buffer.lastIndexOf('\n')
@@ -2514,19 +2534,23 @@ class LineStreamer {
   private async rollStream(): Promise<void> {
     const spent = this.stream
     this.stream = null
+    const carried = this.sentLine ? advanceFence(this.sentFence, this.sentLine) : this.sentFence
     try {
-      // Close the fence before closing the message, or the one being left
-      // behind keeps an open code block and swallows its own last line.
-      if (this.channel === 'trace' && spent && !spent.failed) await spent.write('```\n')
+      if (carried && spent && !spent.failed) await spent.write(closeFence(carried, !this.sentLine))
       await spent?.end()
     } catch (err) {
       log('failed to close a full stream:', err)
     }
     this.atStreamLineStart = true
-    if (this.channel !== 'trace') return
+    this.sentFence = null
+    this.sentLine = ''
+    if (!carried) return
     const next = this.open()
     this.stream = next
-    if (!next.failed) await next.write(`\`\`\`${LineStreamer.TRACE_LANG}\n`)
+    const prefix = openFence(carried)
+    if (!next.failed) await next.write(prefix)
+    if (next.failed) this.sentFence = carried
+    else this.rememberSent(prefix)
   }
 
   private static readonly MEDIA_PREFIX = 'MEDIA:'
@@ -2683,11 +2707,29 @@ class LineStreamer {
     while (this.draining) await this.draining
   }
 
+  private rememberSent(chunk: string): void {
+    this.sentLine += chunk
+    for (let nl = this.sentLine.indexOf('\n'); nl >= 0; nl = this.sentLine.indexOf('\n')) {
+      this.sentFence = advanceFence(this.sentFence, this.sentLine.slice(0, nl))
+      this.sentLine = this.sentLine.slice(nl + 1)
+    }
+  }
+
+  private holdOverflow(chunk: string): void {
+    const carried = this.sentLine ? advanceFence(this.sentFence, this.sentLine) : this.sentFence
+    if (!this.overflow && carried) this.overflow = openFence(carried)
+    this.overflow += chunk
+  }
+
   /**
    * Hand one batch to the open stream, opening one on first use and diverting
    * to `overflow` once QQ has refused.
    */
   private async deliver(chunk: string): Promise<void> {
+    if (this.overflow) {
+      this.holdOverflow(chunk)
+      return
+    }
     if (this.stream?.full) await this.rollStream()
     if (!this.stream && this.finished) log(`streamer #${this.id} opening a stream after finish — nothing will close it`)
     this.stream ??= this.open()
@@ -2702,7 +2744,7 @@ class LineStreamer {
       // back rather than drop it; finish() posts it as a normal message so
       // nothing is lost and nothing already on screen gets repeated.
       if (!this.overflow) log(`streamer #${this.id} diverting to overflow (stream failed, exhausted=${this.stream.exhausted})`)
-      this.overflow += chunk
+      this.holdOverflow(chunk)
       return
     }
     await this.stream.write(chunk)
@@ -2717,20 +2759,19 @@ class LineStreamer {
       // Checked again, because the replacement can fail on its own first write
       // just as easily — or be born failed once passive quota is gone. The
       // chunk still has to land somewhere, and overflow is the last place left.
-      if (this.stream.failed) this.overflow += chunk
+      if (this.stream.failed) this.holdOverflow(chunk)
     }
+    if (!this.stream.failed) this.rememberSent(chunk)
   }
 
   /**
    * Replace a stream QQ has ended with its successor.
    *
-   * rollStream only reopens on the trace channel, where the fence has to be
-   * reinstated; on prose it leaves the slot empty for the next write to fill
-   * lazily, which is too late for a caller that is about to read `failed`.
+   * rollStream reopens when a code fence needs reinstating. Outside a fence
+   * it leaves the slot empty, so the caller that checks `failed` needs one now.
    *
-   * Passive quota is what keeps this from looping: four uses per inbound
-   * message, and once they are gone `open()` hands back a stream that has
-   * already failed, which falls through to overflow exactly as before.
+   * Each failed write attempts at most one replacement. A refused passive
+   * target is marked exhausted and the remainder goes to ordinary messages.
    */
   private async reopen(): Promise<void> {
     await this.rollStream()
@@ -2934,6 +2975,7 @@ async function runSession(conv: Conversation): Promise<void> {
    * The finished message arrives after them and would otherwise repeat it.
    */
   let streamedText = false
+  let proseStartPending = true
 
   /**
    * A code fence the message just sealed was cut inside of, for the next one to
@@ -2989,6 +3031,29 @@ async function runSession(conv: Conversation): Promise<void> {
       log('failed to close stream:', err)
     }
     return true
+  }
+
+  async function rotateForAge(boundary: string): Promise<void> {
+    if (!groupOf(conv) && streamer && rotationDue(streamer.openedAt, STREAM_SETTINGS.rotateAfterMs)) {
+      await closeStreamer(`age: ${boundary}`)
+    }
+  }
+
+  async function prose(text: string): Promise<void> {
+    if (proseStartPending) {
+      await rotateForAge('prose start')
+      proseStartPending = false
+    }
+    traceStarted = false
+    lastKind = null
+    // Inspect each completed line even when a backend sends several paragraphs
+    // in one delta. Blank lines inside code blocks do not trigger a rotation.
+    for (const line of text.split(/(?<=\n)/)) {
+      if (!line) continue
+      streamer ??= await openStreamer()
+      await streamer.push(line)
+      if (streamer.atParagraphEnd) await rotateForAge('paragraph end')
+    }
   }
 
   /** Write into the fenced trace block. Newlines are the caller's to place. */
@@ -3219,15 +3284,21 @@ async function runSession(conv: Conversation): Promise<void> {
           await traceSubagent(`${outcome}：${agent.description}，用时 ${took}（剩 ${subagents.size} 个）`)
         }
       }
+    } else if (m.type === 'agent_message_start') {
+      proseStartPending = true
+      if (!groupOf(conv) && !conv.silent() && STREAM_SETTINGS.separateFinal && m.phase === 'final_answer') {
+        await closeStreamer('final answer')
+        // Final answers are independent Markdown, not continuations of a
+        // progress message's unfinished code block.
+        carriedFence = null
+      }
     } else if (m.type === 'agent_text') {
       if (m.text.trim() && !conv.silent()) conv.lastContent = m.text
       if (!m.streamed && m.text.trim() && !conv.silent()) {
-        if (!streamer) streamer = await openStreamer()
-        traceStarted = false
-        lastKind = null
-        await streamer.push(m.text)
+        await prose(m.text)
       }
       streamedText = false
+      proseStartPending = true
       if (groupOf(conv)) await closeStreamer('group: text complete')
     } else if (m.type === 'agent_tool') {
       toolNames.set(m.id, m.name)
@@ -3249,6 +3320,7 @@ async function runSession(conv: Conversation): Promise<void> {
         const out = summariseResult(name, m.output)
         if (out) await trace(`${out}\n`)
       }
+      if (toolNames.size === 0) await rotateForAge('tool results complete')
     } else if (m.type === 'agent_context') {
       conv.contextTokens = m.totalTokens
       conv.autoCompactTried = false
@@ -3280,6 +3352,7 @@ async function runSession(conv: Conversation): Promise<void> {
       if (ev?.type === 'content_block_start') {
         blockTextChars = 0
         block = ev.content_block?.type ?? null
+        if (block === 'text') proseStartPending = true
         if (block === 'thinking' && conv.traceLevel === 'full') {
           await traceBreak()
           await trace('💭 ')
@@ -3305,16 +3378,9 @@ async function runSession(conv: Conversation): Promise<void> {
           // go out the non-streamed way instead.
           streamedText = true
         } else if (delta?.type === 'text_delta') {
-          if (!streamer) {
-            streamer = await openStreamer()
-            log(`[${conv.key}] streamer #${streamer.id} created for ${conv.chat.replyTo()?.slice(-8) ?? 'none'}`)
-          }
           streamedText = true
-          // Prose closes the block; a later one starts its own entry list.
-          traceStarted = false
-          lastKind = null
           try {
-            await streamer.push(delta.text)
+            await prose(delta.text)
           } catch (err) {
             log('stream push failed:', err)
           }
@@ -3426,6 +3492,7 @@ async function runSession(conv: Conversation): Promise<void> {
       // After the summaries, not before. Those describe work that finished
       // ahead of the operator's message, so they belong to the stream above.
       if (sawToolResult && conv.sealPending && toolNames.size === 0) await closeStreamer('operator message joins')
+      if (sawToolResult && toolNames.size === 0) await rotateForAge('tool results complete')
     } else if (m.type === 'result') {
       // Where the stream closes when nothing closed it earlier. A turn can also
       // end without a final assistant message (interrupt, error), and this
@@ -3434,6 +3501,7 @@ async function runSession(conv: Conversation): Promise<void> {
       await closeStreamer('turn end')
       block = null
       streamedText = false
+      proseStartPending = true
       // A fence is only carried across a seal inside one reply. A turn that
       // ended inside one left it unbalanced on its own, and reopening it over
       // the next turn's first words would spread one mistake across two.

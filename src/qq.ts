@@ -24,6 +24,7 @@ import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { imageSize } from 'image-size'
 import { chunkMarkdown } from './markdown.js'
+import { readStreamSettings } from './stream-policy.js'
 
 // ---------------------------------------------------------------- paths & env
 
@@ -61,6 +62,7 @@ export function loadEnvFile(): void {
 }
 
 loadEnvFile()
+export const STREAM_SETTINGS = readStreamSettings(process.env)
 
 const configuredBackend = process.env.QQ_AGENT_BACKEND ?? 'claude'
 if (configuredBackend !== 'claude' && configuredBackend !== 'codex') throw new Error('QQ_AGENT_BACKEND must be claude or codex')
@@ -258,8 +260,9 @@ async function qqFetch(
 // a limited number of them for a limited time. Past either bound a message must
 // go out as "active", which draws on a separate allowance.
 //
-// Single chat: 4 uses within 60 minutes (the docs say 5; 4 is what this bridge
-// was built against), and 1000 active messages a day per user, at 10/qps.
+// Single chat: a 60-minute passive window. The local use cap is configurable
+// because owner-use quotas differ; zero leaves reply counts to QQ. Active
+// messages have a separate allowance, historically 1000/day per user at 10/qps.
 // Appends wait on each other, so this bridge measures ~2.8/s at its fastest and
 // cannot approach that rate.
 //
@@ -274,7 +277,7 @@ async function qqFetch(
 
 type PassiveRule = { maxUses: number; ttlMs: number }
 
-const C2C_PASSIVE: PassiveRule = { maxUses: 4, ttlMs: 60 * 60 * 1000 }
+const C2C_PASSIVE: PassiveRule = { maxUses: STREAM_SETTINGS.c2cPassiveMaxUses, ttlMs: 60 * 60 * 1000 }
 const GROUP_PASSIVE: PassiveRule = { maxUses: 5, ttlMs: 5 * 60 * 1000 }
 
 /**
@@ -284,10 +287,10 @@ const GROUP_PASSIVE: PassiveRule = { maxUses: 5, ttlMs: 5 * 60 * 1000 }
  */
 const GROUP_PASSIVE_MARGIN_MS = 10_000
 
-type PassiveEntry = { used: number; firstAt: number }
+type PassiveEntry = { used: number; firstAt: number; rejected?: boolean }
 
 function passiveSpent(e: PassiveEntry, rule: PassiveRule, now = Date.now()): boolean {
-  return e.used >= rule.maxUses || now - e.firstAt >= rule.ttlMs
+  return Boolean(e.rejected) || (rule.maxUses > 0 && e.used >= rule.maxUses) || now - e.firstAt >= rule.ttlMs
 }
 
 // Persisted so a restarted bridge can still answer the operator's last message:
@@ -340,6 +343,24 @@ function claimPassive(msgId: string | undefined): string | null {
   return msgId
 }
 
+function rejectPassive(msgId: string): void {
+  const entry = passiveQuota.get(msgId)
+  if (entry) {
+    entry.rejected = true
+    savePassive()
+  }
+}
+
+/** QQ's send-message error table: expired id, expired msg_id, passive quota. */
+function passiveRefused(detail: string): boolean {
+  try {
+    const body = JSON.parse(detail) as { code?: number; err_code?: number }
+    return [304103, 40034005, 40034128].includes(Number(body.code ?? body.err_code))
+  } catch {
+    return false
+  }
+}
+
 /**
  * Recent messages per group, oldest first, each with the uses it has left.
  *
@@ -387,8 +408,11 @@ function claimGroupPassive(group: string): string | null {
 
 setInterval(() => {
   const now = Date.now()
+  const referenced = new Set(lastInboundMsgId.values())
   for (const [id, e] of passiveQuota) {
-    if (passiveSpent(e, C2C_PASSIVE, now)) passiveQuota.delete(id)
+    // Keep the newest target's spent marker. Deleting it would make the next
+    // send treat an expired or rejected inbound as a fresh passive allowance.
+    if (now - e.firstAt >= C2C_PASSIVE.ttlMs && !referenced.has(id)) passiveQuota.delete(id)
   }
   for (const [group, list] of groupInbound) {
     const live = list.filter(m => !passiveSpent(m.entry, GROUP_PASSIVE, now))
@@ -456,6 +480,23 @@ function chunkText(text: string): string[] {
 
 let msgSeq = 1
 
+async function postUserMessage(openid: string, body: Record<string, unknown>, replyTo?: string): Promise<void> {
+  const passiveId = claimPassive(replyTo)
+  const post = (id: string | null) => qqFetch(`/v2/users/${openid}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ ...body, msg_seq: msgSeq++, ...(id ? { msg_id: id } : {}) }),
+  })
+  let res = await post(passiveId)
+  if (!res.ok && passiveId) {
+    const detail = await res.text()
+    if (!passiveRefused(detail)) throw new Error(`QQ send failed: ${res.status} ${detail.slice(0, 200)}`)
+    rejectPassive(passiveId)
+    log(`private passive send refused [${res.status}] — retrying as active:`, detail.slice(0, 200))
+    res = await post(null)
+  }
+  if (!res.ok) throw new Error(`QQ send failed: ${res.status} ${(await res.text()).slice(0, 200)}`)
+}
+
 /**
  * Send to a QQ user. Passive when quota allows, active otherwise.
  *
@@ -480,24 +521,12 @@ export async function sendToQQ(
   const chunks = chunkText(text)
 
   for (const [i, chunk] of chunks.entries()) {
-    const passiveId = claimPassive(replyTo)
     const body: Record<string, unknown> = {
       markdown: { content: chunk },
       msg_type: 2,
-      msg_seq: msgSeq++,
     }
-    if (passiveId) body.msg_id = passiveId
     if (keyboard && i === chunks.length - 1) body.keyboard = keyboard
-
-    const res = await qqFetch(`/v2/users/${openid}/messages`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    })
-    if (!res.ok) {
-      const detail = await res.text()
-      log(`send failed [${res.status}] passive=${Boolean(passiveId)}:`, detail.slice(0, 300))
-      throw new Error(`QQ send failed: ${res.status}`)
-    }
+    await postUserMessage(openid, body, replyTo)
   }
 }
 
@@ -847,10 +876,11 @@ export function createStream(openid: string, replyTo?: string): StreamHandle {
       body = (await res.text()).slice(0, 200)
       if (res.status < 500 || attempt >= STREAM_RETRIES) {
         failed = true
-        // 40034019 is about the msg_id, not this particular stream, so it is
-        // the one refusal a replacement cannot get around.
+        // A closed guide or refused passive allowance belongs to this inbound
+        // target; replacing only the stream cannot make it usable again.
         try {
-          if ((JSON.parse(body) as { code?: number }).code === STREAM_GUIDE_OVER) exhausted = true
+          if ((JSON.parse(body) as { code?: number }).code === STREAM_GUIDE_OVER || passiveRefused(body)) exhausted = true
+          if (passiveId && passiveRefused(body)) rejectPassive(passiveId)
         } catch {
           // Body was not the documented JSON; treat it as an ordinary failure.
         }
@@ -1496,10 +1526,6 @@ function mediaPayload(fileInfo: string, caption?: string): Record<string, unknow
   return send
 }
 
-function mediaBody(fileInfo: string, passiveId: string | null, caption?: string): Record<string, unknown> {
-  return { ...mediaPayload(fileInfo, caption), msg_seq: msgSeq++, ...(passiveId ? { msg_id: passiveId } : {}) }
-}
-
 /** Send a local file to a user as a native QQ attachment. */
 export async function sendFile(
   openid: string,
@@ -1509,11 +1535,7 @@ export async function sendFile(
 ): Promise<void> {
   await beforeSend(openid)
   const fileInfo = await uploadFile(`/v2/users/${openid}`, path)
-  const res = await qqFetch(`/v2/users/${openid}/messages`, {
-    method: 'POST',
-    body: JSON.stringify(mediaBody(fileInfo, claimPassive(replyTo), caption)),
-  })
-  if (!res.ok) throw new Error(`发送失败 ${res.status}: ${(await res.text()).slice(0, 200)}`)
+  await postUserMessage(openid, mediaPayload(fileInfo, caption), replyTo)
 }
 
 /**
