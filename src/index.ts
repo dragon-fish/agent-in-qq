@@ -21,6 +21,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { History } from './history.js'
 import { nativePath } from './paths.js'
+import { advanceFence, openFence, closeFence, type MarkdownFence } from './markdown.js'
 import {
   attachmentsBlock,
   BOT_ROUND_LIMIT,
@@ -2315,6 +2316,8 @@ async function deliverReply(conv: Conversation, text: string): Promise<void> {
  */
 type Channel = 'prose' | 'trace'
 
+type ProseContinuation = { fence: MarkdownFence | null; pending: string }
+
 class LineStreamer {
   private static nextId = 1
   /** Names this streamer in the log, so a seal can be matched to what it sealed. */
@@ -2370,8 +2373,7 @@ class LineStreamer {
       await this.emit(complete, wasAtStart)
     }
 
-    // Waiting for the newline is only ever about recognising a MEDIA line, and
-    // that is decided by the first few characters. Once the line cannot be one,
+    // MEDIA and fence syntax need whole lines. Once the line cannot be either,
     // release immediately — the transport coalesces on its own clock, so
     // holding text back here only makes that clock arrive with nothing to
     // send. Twelve characters was the old threshold, and at typical generation
@@ -2382,7 +2384,7 @@ class LineStreamer {
     // Inside a fence there is nothing to gain either way: released mid-line, a
     // thinking summary twitches forward a few characters at a time in a box
     // the eye is already skimming. Whole lines only.
-    if (this.channel === 'prose' && this.buffer && !this.mightBeMedia()) {
+    if (this.channel === 'prose' && this.buffer && !this.mightBeMedia() && !this.mightBeFence()) {
       const chunk = this.buffer
       this.buffer = ''
       this.atLineStart = false
@@ -2391,9 +2393,8 @@ class LineStreamer {
   }
 
   /**
-   * Close one channel and open the other. The fence character is the same
-   * either way — ``` both ends the code block and starts it — so a switch is
-   * always exactly one fence, whichever direction it goes.
+   * Close one channel and open the other, keeping the prose's fence separate
+   * from the trace's triple-backtick fence.
    */
   private async switchTo(next: Channel): Promise<void> {
     if (this.buffer) {
@@ -2404,22 +2405,23 @@ class LineStreamer {
       await this.emit(rest, wasAtStart)
     }
     if (next === 'trace') {
+      if (this.fenceLine) {
+        this.trackProseFence(this.fenceLine)
+        this.fenceLine = ''
+      }
       // The reply may itself be inside a code block — showing code is a normal
       // thing to do. Opening the trace block without closing that one first
       // means the trace's own fence closes the reply's block instead, and
       // every fence after it lands on the wrong side. Suspend it, and reopen
       // it on the way back with the language it was written with.
-      // Through writeFence, which puts it on a line of its own. Written by
-      // hand it landed against the end of whatever the reply had just said,
-      // and a fence that does not start its line is not a fence at all — it
-      // is inline-code punctuation, so the block it was meant to close stayed
-      // open and everything after it nested one level too deep.
-      if (this.proseFence !== null) await this.writeFence(false)
+      // Each fence must start on its own line; adjoining it to the previous
+      // text makes it inline punctuation and leaves the block open.
+      if (this.proseFence !== null) this.writeThrough(closeFence(this.proseFence, this.atStreamLineStart))
       await this.writeFence(true)
     } else {
       await this.writeFence(false)
       if (this.proseFence !== null) {
-        this.writeThrough(`${this.atStreamLineStart ? '' : '\n'}\`\`\`${this.proseFence}\n`)
+        this.writeThrough(`${this.atStreamLineStart ? '' : '\n'}${openFence(this.proseFence)}`)
       }
     }
     // Blank lines do not carry across a fence; the fence writers place their
@@ -2429,10 +2431,10 @@ class LineStreamer {
   }
 
   /**
-   * The info string of the reply's own open code block, or null when the reply
+   * The reply's own open code fence, or null when the reply
    * is not inside one. Tracked because the trace has to step around it.
    */
-  private proseFence: string | null = null
+  private proseFence: MarkdownFence | null = null
 
   /** The line being assembled for fence tracking, however the text was cut up. */
   private fenceLine = ''
@@ -2462,10 +2464,7 @@ class LineStreamer {
 
   /** Update `proseFence` for one line of the reply. */
   private trackProseFence(line: string): void {
-    const fence = /^ {0,3}(`{3,}|~{3,})\s*(.*)$/.exec(line.replace(/\n$/, ''))
-    if (!fence) return
-    if (this.proseFence === null) this.proseFence = fence[2].trim()
-    else this.proseFence = null
+    this.proseFence = advanceFence(this.proseFence, line)
   }
 
   /**
@@ -2543,14 +2542,23 @@ class LineStreamer {
     )
   }
 
+  /** Keep incomplete fence syntax buffered so a seal can move it intact. */
+  private mightBeFence(): boolean {
+    return this.atLineStart && /^ {0,3}(?:`{1,2}|~{1,2}|`{3,}[^`]*|~{3,}.*)$/.test(this.buffer)
+  }
+
   /**
    * Flush the trailing partial line, close the stream, and post any overflow.
    *
-   * Returns the info string of a code fence the reply was still inside, for
-   * the next message to reopen, or null when it ended outside one.
+   * Carries an open fence and any incomplete fence syntax to the next message.
    */
-  async finish(): Promise<string | null> {
+  async finish(carryPartialFence = false): Promise<ProseContinuation | null> {
     this.finished = true
+    const pending = carryPartialFence && this.mightBeFence() ? this.buffer : ''
+    if (pending) {
+      this.buffer = ''
+      this.fenceLine = ''
+    }
     if (this.buffer) {
       const rest = this.buffer
       const wasAtStart = this.atLineStart
@@ -2559,8 +2567,12 @@ class LineStreamer {
     }
     // Trailing blank lines are not worth a message of their own.
     this.pendingBlank = ''
-    // A code block the reply opened is not finished, only interrupted. Handed
-    // back so the next message can pick it up; see resumeProseFence.
+    // A closing fence at the end of a reply need not have a trailing newline.
+    if (this.fenceLine) {
+      this.trackProseFence(this.fenceLine)
+      this.fenceLine = ''
+    }
+    // Reopen the original fence if another message continues this reply.
     const carried = this.proseFence
     // A turn that ends mid-trace — interrupted, or one that never got round to
     // an answer — would otherwise leave the fence open and swallow whatever the
@@ -2570,7 +2582,7 @@ class LineStreamer {
       await this.writeFence(false)
       this.channel = 'prose'
     } else if (carried !== null) {
-      this.writeThrough(`${this.atStreamLineStart ? '' : '\n'}\`\`\`\n`)
+      this.writeThrough(closeFence(carried, this.atStreamLineStart))
     }
     this.proseFence = null
     // Everything above was queued, not sent. Closing the stream out from under
@@ -2585,7 +2597,7 @@ class LineStreamer {
       log(`streamer #${this.id} posting ${rest.length} chars of overflow as a message`)
       await this.sendText(rest.trim())
     }
-    return carried
+    return carried || pending ? { fence: carried, pending } : null
   }
 
   /**
@@ -2598,9 +2610,11 @@ class LineStreamer {
    * fresh message, reads as an *opening* fence and swallows everything after
    * it. Both halves render wrong, which is worse than either alone.
    */
-  resumeProseFence(info: string): void {
-    this.proseFence = info
-    this.writeThrough(`\`\`\`${info}\n`)
+  resumeProseFence(continuation: ProseContinuation): void {
+    this.proseFence = continuation.fence
+    if (continuation.fence) this.writeThrough(openFence(continuation.fence))
+    this.buffer = continuation.pending
+    this.fenceLine = continuation.pending
   }
 
   /**
@@ -2926,7 +2940,7 @@ async function runSession(conv: Conversation): Promise<void> {
    * reopen. Now that a seal can land mid-turn, it lands mid-code-block often —
    * the reply quotes a log, a tool result comes back partway through it.
    */
-  let carriedFence: string | null = null
+  let carriedFence: ProseContinuation | null = null
 
   /**
    * Whether the streamer is handling one of its own MEDIA lines: uploading an
@@ -2970,7 +2984,7 @@ async function runSession(conv: Conversation): Promise<void> {
     const s = streamer
     streamer = null
     try {
-      carriedFence = await s.finish()
+      carriedFence = await s.finish(reason !== 'turn end')
     } catch (err) {
       log('failed to close stream:', err)
     }

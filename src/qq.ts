@@ -23,6 +23,7 @@ import { open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { imageSize } from 'image-size'
+import { chunkMarkdown } from './markdown.js'
 
 // ---------------------------------------------------------------- paths & env
 
@@ -450,26 +451,7 @@ export function drainRelayed(): RelayedNote[] {
 const MAX_CHUNK = 1500
 
 function chunkText(text: string): string[] {
-  if (text.length <= MAX_CHUNK) return [text]
-  const chunks: string[] = []
-  let buf = ''
-  for (const line of text.split('\n')) {
-    if (buf && buf.length + line.length + 1 > MAX_CHUNK) {
-      chunks.push(buf)
-      buf = ''
-    }
-    if (line.length > MAX_CHUNK) {
-      if (buf) {
-        chunks.push(buf)
-        buf = ''
-      }
-      for (let i = 0; i < line.length; i += MAX_CHUNK) chunks.push(line.slice(i, i + MAX_CHUNK))
-      continue
-    }
-    buf = buf ? `${buf}\n${line}` : line
-  }
-  if (buf) chunks.push(buf)
-  return chunks
+  return chunkMarkdown(text, MAX_CHUNK)
 }
 
 let msgSeq = 1
