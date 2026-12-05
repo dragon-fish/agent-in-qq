@@ -26,7 +26,9 @@ Codex 的凭据和启动方式见[配置第二个 Codex bot](#配置第二个-co
   所以长任务不会把答案埋掉，也不额外花消息条数。`/verbose` 可切三档：完整过程 / 只报进度 / 只要答案
 - **审批**：人工审批发到主人私聊，点「允许」或「拒绝」。Claude 默认 `auto`。Codex 默认工作区可写，私聊和群聊均由 Codex 自动审核，可用 `/mode approval` 切换。
 - **提问**：agent 需要你拿主意时，可以通过 `qq_ask` 推一组按钮。
-- **斜杠指令**：`/help` `/stop` `/clear` `/compact` `/context` `/usage` `/model` `/mode` `/verbose` `/resume` `/cwd` `/status` `/version` `/op` `/nick` `/group` `/restart`。
+- **斜杠指令**：`/ping` `/help` `/stop` `/clear` `/compact` `/context` `/usage` `/model` `/mode` `/verbose` `/resume` `/cwd` `/status` `/version` `/op` `/nick` `/group` `/restart`。
+  `/ping` 空闲时回复 `pong`；有发送流时结束旧流并回复 `re-streaming`，后续输出走新流，模型任务继续。
+  `/ping 任意参数` 在没有发送流时，还会完整重发最近一条已完成的正文（不含思考和工具日志，按对话缓存，重启后清空）。
   `/restart`（别名 `/reload`）立即重启进程、加载新代码，只在以服务方式运行时可用（launchd 或 Windows 计划任务）。
   `/restart 附言` 会把附言写进唤醒便条 `wake.md`：新进程起来后若该文件非空，就把内容交给私聊里的 agent 自动接续并
   通知你，随后清空文件，原文留在 `wake.md.last`。agent 自己重启前也会往里写交接。

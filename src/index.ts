@@ -617,6 +617,9 @@ class Conversation {
    */
   streamOpen: () => boolean = () => false
 
+  /** Latest completed prose visible in this chat; never trace or silent output. */
+  lastContent: string | null = null
+
   /** Slash commands run here since the agent last heard from the operator. */
   readonly commandLog: CommandRecord[] = []
 
@@ -2032,6 +2035,9 @@ type CommandOrigin = { sender: string; mentions: GroupMember[] }
 function commandDeps(conv: Conversation, origin: CommandOrigin): CommandDeps {
   return {
     reply: text => conv.chat.send(text),
+    streamOpen: () => conv.streamOpen(),
+    lastContent: () => conv.lastContent,
+    resendContent: text => deliverReply(conv, text),
     askChoice: (options, render) => askChoice(conv, options, render, true),
     query: () => conv.query,
     backend: BACKEND,
@@ -3200,6 +3206,7 @@ async function runSession(conv: Conversation): Promise<void> {
         }
       }
     } else if (m.type === 'agent_text') {
+      if (m.text.trim() && !conv.silent()) conv.lastContent = m.text
       if (!m.streamed && m.text.trim() && !conv.silent()) {
         if (!streamer) streamer = await openStreamer()
         traceStarted = false
@@ -3308,6 +3315,11 @@ async function runSession(conv: Conversation): Promise<void> {
         block = null
       }
     } else if (m.type === 'assistant') {
+      const content = (m.message?.content ?? [])
+        .filter((b: { type: string }) => b.type === 'text')
+        .map((b: { text: string }) => b.text)
+        .join('')
+      if (content.trim() && !conv.silent()) conv.lastContent = content
       // The finished message arrives after its deltas. Its text is only needed
       // when the stream never got off the ground — then this is where the whole
       // thing goes out the old way. Its tool calls, though, are needed every

@@ -30,6 +30,11 @@ type SessionInfo = {
 export type CommandDeps = {
   /** Send a message to the operator. */
   reply(text: string): Promise<void>
+  /** Snapshot the sending state before a command reply seals the stream. */
+  streamOpen(): boolean
+  /** The latest completed, visible assistant message's prose, without trace. */
+  lastContent(): string | null
+  resendContent(text: string): Promise<void>
   /**
    * Present options as buttons and wait. Returns the chosen index, or -1 when
    * the operator answered with something that matched no option.
@@ -341,6 +346,20 @@ async function chooseCodexApproval(arg: string | undefined, deps: CommandDeps): 
 }
 
 register(
+  {
+    name: 'ping',
+    usage: '/ping [任意参数]',
+    summary: '检查在线、切流；空闲时带参数重发正文',
+    async run(arg, deps) {
+      const streaming = deps.streamOpen()
+      const content = arg && !streaming ? deps.lastContent() : null
+      // The standalone reply seals the old stream; subsequent output opens a
+      // new one against this inbound message without interrupting the model.
+      await deps.reply(streaming ? 're-streaming' : 'pong')
+      if (content) await deps.resendContent(content)
+    },
+  },
+
   {
     name: 'help',
     aliases: ['h'],
