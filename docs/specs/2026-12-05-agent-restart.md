@@ -4,7 +4,7 @@
 让 agent 通过桥接工具重启自身，避免把一次性延迟重启注册成持续运行的系统任务。
 
 ## 范围
-Claude、Codex 共用重启入口；更新用户命令、帮助和 patch-agent-in-qq skill。不修改系统托管配置或增加重启风暴回滚。
+Claude、Codex 共用重启入口；更新用户命令、帮助、operator context 和 patch-agent-in-qq skill。不修改系统托管配置或增加重启风暴回滚。
 
 ## 决定
 1. 保留系统托管检查：仅识别到 launchd 或 Windows 计划任务时允许重启；用户命令与 agent 工具共用检查。
@@ -23,5 +23,5 @@ Claude、Codex 共用重启入口；更新用户命令、帮助和 patch-agent-i
 - 默认立即执行的命令先送出确认，再退出；agent 工具默认返回安排后等待 15 秒。
 - 延迟到达前不退出，到达后只执行一次；重复请求不覆盖首次时间或附言。
 - 附言保留在 wake.md，重启沿用现有会话和正常停机流程。
-- Claude 与 Codex 都能发现工具，包括恢复的 Codex 会话。
+- Claude 与新建的 Codex 会话都能发现工具；已注册该工具的 Codex 会话恢复后仍可调用。Codex 恢复接口不能追加动态工具，既有旧会话需由用户明确新建，不自动清空。
 - 定向逻辑测试与类型检查通过，README、帮助和 skill 与实现一致。

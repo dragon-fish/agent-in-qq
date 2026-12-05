@@ -16,6 +16,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { nativePath } from './paths.js'
+import { parseRestartArgs, restartMessage, type RestartPlan } from './restart.js'
 
 /** How much meaning the buttons carry on their own; see buildAskKeyboard. */
 export type AskMode = 'text' | 'truncated' | 'letters'
@@ -73,13 +74,11 @@ export type CommandDeps = {
   verbose(): 'full' | 'balanced' | 'off'
   setVerbose(level: 'full' | 'balanced' | 'off'): void
   counts(): { allowed: number; approvals: number; questions: number }
-  /** What brings the process back after it exits, or null when nothing does. */
-  supervisor(): 'launchd' | 'schtasks' | null
   /**
    * Exit through the normal shutdown path; the supervisor starts a fresh process.
    * `remark` is appended to the wake note, so the next process hands it to the agent.
    */
-  restartProcess(remark: string): void
+  restartProcess(delaySeconds: number, remark: string, acknowledge: (plan: RestartPlan) => Promise<void>): Promise<void>
   /** Whether whoever sent this command is the owner. */
   senderIsOwner(): boolean
   /** Which kind of chat the command was sent in. */
@@ -797,13 +796,11 @@ register(
     name: 'restart',
     aliases: ['reload'],
     scope: 'private',
-    usage: '/restart [附言]',
-    summary: '立即重启 bridge 进程，加载新代码',
+    usage: '/restart [--delay 秒数] [附言]',
+    summary: '立即或延迟重启 bridge，加载新代码',
     async run(arg, deps) {
-      const supervisor = deps.supervisor()
-      if (!supervisor) return refuseUnsupervised(deps)
-      await deps.reply(`🔄 正在重启，${SUPERVISOR_WORDS[supervisor]}。`)
-      deps.restartProcess(arg)
+      const { delaySeconds, remark } = parseRestartArgs(arg)
+      await deps.restartProcess(delaySeconds, remark, plan => deps.reply(restartMessage(plan)))
     },
   },
 
@@ -1055,23 +1052,6 @@ async function groupInfoText(deps: CommandDeps): Promise<string> {
     `verbose：\`${deps.verbose()}\``,
   )
   return lines.join('\n')
-}
-
-// ------------------------------------------------------------------- restart
-//
-// Without a supervisor the process would simply die and nothing would answer
-// QQ until someone reached the machine, so /restart refuses that case.
-
-async function refuseUnsupervised(deps: CommandDeps): Promise<void> {
-  await deps.reply(
-    '这个进程不是由系统服务启动的，退出后没有东西会把它拉起来，所以不执行。' +
-      '用 `service/install.sh`（Windows 用 `service/install.ps1`）装成服务后再试。',
-  )
-}
-
-const SUPERVISOR_WORDS = {
-  launchd: 'launchd 会立刻把它拉起来',
-  schtasks: '计划任务的 watchdog 会在一分钟内把它拉起来',
 }
 
 /**
