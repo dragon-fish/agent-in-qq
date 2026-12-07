@@ -252,7 +252,7 @@ Get-Content -Wait ~/.claude/channels/qq/bridge.log    # 日志
 | 变量 | 默认值 | 含义 |
 | --- | --- | --- |
 | `QQ_STREAM_ROTATE_AFTER_SECONDS` | `120` | 单条流达到此秒数后，在一批工具结果返回、下一段正文开始或代码块外的完整段落末尾切换；`0` 关闭时间轮换 |
-| `QQ_STREAM_SEPARATE_FINAL` | `true` | Codex 提供 `final_answer` 阶段时，最终答复另开一条；`false` 关闭 |
+| `QQ_STREAM_SEPARATE_FINAL` | `true` | 最终答复另开一条：Codex 看 `final_answer` 阶段；Claude 看 agent 写在行首的 `<\|final_message\|>` 标记（操作说明要求它在结论前写，标记本身不会发出）；`false` 关闭 |
 | `QQ_C2C_PASSIVE_MAX_USES` | `4` | 每条私聊入站消息的本地被动回复次数上限；`0` 不在本地限制次数，仍保留 60 分钟时效并受 QQ 实际额度约束 |
 
 普通进度与工具过程继续共用未超时的流；没有后续输出时不创建空流。没有明确最终阶段的消息（包括 Claude）只按时间规则轮换，不根据正文猜测最终答复。数字只接受非负整数，布尔值只接受 `true` / `false`，无效配置会阻止启动。

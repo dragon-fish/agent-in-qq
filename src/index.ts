@@ -10,6 +10,7 @@
  * report on it.
  */
 
+import { FINAL, FinalMarkerSplitter, stripFinalMarker } from './final-marker.js'
 import { createSdkMcpServer, listSessions, query, tool, type SDKUserMessage as ClaudeUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { checkCodex, CodexSession, initialCodexApprovalMode, initialCodexMode, listCodexSessions, type CodexApprovalMode } from './codex.js'
 import { z } from 'zod'
@@ -1360,7 +1361,7 @@ function qqToolsFor(conv: Conversation) {
         { text: z.string().min(1).describe('What to post, markdown as in an ordinary reply') },
         async ({ text }) => {
           try {
-            await deliverReply(conv, text.trim())
+            await deliverReply(conv, stripFinalMarker(text).trim())
           } catch (err) {
             return { content: [{ type: 'text' as const, text: `Not posted: ${err}` }], isError: true }
           }
@@ -3000,6 +3001,15 @@ async function runSession(conv: Conversation): Promise<void> {
    */
   let streamedText = false
   let proseStartPending = true
+  /**
+   * The agent's own word that its conclusion starts here (FINAL_MARKER). Claude Code says nothing
+   * of which text ends a turn until it has streamed, so this is the only way to give the
+   * conclusion a message of its own. Codex marks it too (`final_answer`); a marker it writes as
+   * well finds that stream already closed and only disappears.
+   */
+  const finalSplit = new FinalMarkerSplitter()
+  /** Just sealed for the conclusion: its leading blank lines are not worth a message. */
+  let trimAfterFinal = false
 
   /**
    * A code fence the message just sealed was cut inside of, for the next one to
@@ -3078,6 +3088,37 @@ async function runSession(conv: Conversation): Promise<void> {
       await streamer.push(line)
       if (streamer.atParagraphEnd) await rotateForAge('paragraph end')
     }
+  }
+
+  /** Streamed text, cut where the agent marked its conclusion. */
+  async function streamProse(text: string): Promise<void> {
+    for (const piece of finalSplit.push(text)) {
+      if (piece === FINAL) await sealForFinal()
+      else await proseAfterFinal(piece)
+    }
+  }
+
+  /** The text is over: a held-back tail that never became the marker is text after all. */
+  async function flushProse(): Promise<void> {
+    const rest = finalSplit.flush()
+    if (rest) await proseAfterFinal(rest)
+  }
+
+  async function proseAfterFinal(text: string): Promise<void> {
+    if (trimAfterFinal) {
+      text = text.replace(/^\s+/, '')
+      if (!text) return
+      trimAfterFinal = false
+    }
+    await prose(text)
+  }
+
+  async function sealForFinal(): Promise<void> {
+    trimAfterFinal = true
+    if (groupOf(conv) || conv.silent() || !STREAM_SETTINGS.separateFinal) return
+    await closeStreamer('final message')
+    // The conclusion is independent Markdown, not a continuation of a code block above it.
+    carriedFence = null
   }
 
   /** Write into the fenced trace block. Newlines are the caller's to place. */
@@ -3317,9 +3358,11 @@ async function runSession(conv: Conversation): Promise<void> {
         carriedFence = null
       }
     } else if (m.type === 'agent_text') {
-      if (m.text.trim() && !conv.silent()) conv.lastContent = m.text
+      await flushProse()
+      if (m.text.trim() && !conv.silent()) conv.lastContent = stripFinalMarker(m.text)
       if (!m.streamed && m.text.trim() && !conv.silent()) {
-        await prose(m.text)
+        await streamProse(m.text)
+        await flushProse()
       }
       streamedText = false
       proseStartPending = true
@@ -3404,7 +3447,7 @@ async function runSession(conv: Conversation): Promise<void> {
         } else if (delta?.type === 'text_delta') {
           streamedText = true
           try {
-            await prose(delta.text)
+            await streamProse(delta.text)
           } catch (err) {
             log('stream push failed:', err)
           }
@@ -3416,6 +3459,7 @@ async function runSession(conv: Conversation): Promise<void> {
         // trace only flushes whole lines — without this the last thought can
         // sit in the buffer until something else happens to end one.
         if (block === 'thinking' && conv.traceLevel === 'full') await traceEndLine()
+        if (block === 'text') await flushProse()
         block = null
       }
     } else if (m.type === 'assistant') {
@@ -3423,7 +3467,8 @@ async function runSession(conv: Conversation): Promise<void> {
         .filter((b: { type: string }) => b.type === 'text')
         .map((b: { text: string }) => b.text)
         .join('')
-      if (content.trim() && !conv.silent()) conv.lastContent = content
+      await flushProse()
+      if (content.trim() && !conv.silent()) conv.lastContent = stripFinalMarker(content)
       // The finished message arrives after its deltas. Its text is only needed
       // when the stream never got off the ground — then this is where the whole
       // thing goes out the old way. Its tool calls, though, are needed every
@@ -3454,7 +3499,7 @@ async function runSession(conv: Conversation): Promise<void> {
           log(`[${conv.key}] silent turn: ${b.text.length} chars not posted`)
         } else if (b.type === 'text' && b.text.trim() && !streamedText) {
           try {
-            await deliverReply(conv, b.text.trim())
+            await deliverReply(conv, stripFinalMarker(b.text).trim())
           } catch (err) {
             log('failed to deliver reply:', err)
           }
@@ -3522,6 +3567,8 @@ async function runSession(conv: Conversation): Promise<void> {
       // end without a final assistant message (interrupt, error), and this
       // catches that too rather than leaving it half-written. The trace
       // bookkeeping is reset by closeStreamer itself.
+      await flushProse()
+      trimAfterFinal = false
       await closeStreamer('turn end')
       block = null
       streamedText = false
