@@ -14,7 +14,7 @@ import { FINAL, FinalMarkerSplitter, stripFinalMarker } from './final-marker.js'
 import { createSdkMcpServer, listSessions, query, tool, type SDKUserMessage as ClaudeUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { checkCodex, CodexSession, initialCodexApprovalMode, initialCodexMode, listCodexSessions, type CodexApprovalMode } from './codex.js'
 import { z } from 'zod'
-import { buildHead, dispatch, panelEntries, type CommandDeps } from './commands.js'
+import { AGENT_COMMANDS, buildHead, commandOf, dispatch, panelEntries, type CommandDeps } from './commands.js'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir, uptime } from 'node:os'
@@ -574,6 +574,18 @@ class Conversation {
   publicInput(): boolean {
     for (const id of this.fromPublic) if (!this.owed.has(id)) this.fromPublic.delete(id)
     return this.fromPublic.size > 0
+  }
+
+  /**
+   * Messages from anyone but the owner — ops, bots, the public, other
+   * conversations' agents — by queue uuid. A superset of `fromPublic`.
+   */
+  readonly fromOthers = new Set<string>()
+
+  /** Like `publicInput`, for anything the owner did not say: what gates acting with the owner's authority. */
+  othersInput(): boolean {
+    for (const id of this.fromOthers) if (!this.owed.has(id)) this.fromOthers.delete(id)
+    return this.fromOthers.size > 0
   }
   /** Who the turn under way answers, as Claude Code reports taking messages; cleared by its result. */
   turn: Record<InputKind, boolean> = { human: false, agent: false }
@@ -1483,6 +1495,57 @@ function qqToolsFor(conv: Conversation) {
         },
       ),
       tool(
+        'qq_command',
+        "Run one of the bridge's slash commands for the owner, so they can ask in their own words instead of " +
+          'typing it: ' + [...AGENT_COMMANDS].map(c => `/${c}`).join(' ') + '. Give the command as the owner ' +
+          'would type it, with every argument — it cannot show a picker — and a member as their member_openid ' +
+          "(/op add <openid> remark). Its reply comes back as this tool's result; tell the owner what changed. " +
+          'Acts on this conversation, or on the group named by `group`. Only in a turn the owner started, ' +
+          'with no message from anyone else in it or waiting.',
+        {
+          command: z.string().describe('The slash command, e.g. "/group open on"'),
+          group: z.string().optional().describe("Another group's openid or conversation key to act on"),
+        },
+        async ({ command, group }) => {
+          const reply = (t: string, isError = false) => ({ content: [{ type: 'text' as const, text: t }], isError })
+          const by = conv.chain.origin?.speaker
+          if (!by || !isOwner(by.openid)) return reply('Refused: only a turn the owner started may run commands.', true)
+          // Not only the public: an op's or another agent's request read
+          // in the same turn as the owner's would pass for the owner's.
+          if (conv.othersInput() || conv.chain.depth > 0) {
+            return reply(
+              'Refused: something the owner did not say — another member, a bot, or another agent — is in this ' +
+                'turn or waiting. Finish it, then run this when the owner asks again.',
+              true,
+            )
+          }
+          const name = commandOf(command)
+          if (!name) return reply(`Not a command: ${command}`, true)
+          if (!AGENT_COMMANDS.has(name)) {
+            return reply(`/${name} is the owner's to type; ask them to send it themselves.`, true)
+          }
+          const openid = group?.startsWith(GROUP_PREFIX) ? group.slice(GROUP_PREFIX.length) : group
+          if (openid && !history.groups().some(g => g.group_openid === openid)) {
+            return reply(`No group ${openid} on record. Known: ${history.groups().map(g => `${g.group_openid} ${groupLabel(g.group_openid)}`).join(', ') || '(none)'}`, true)
+          }
+          const target = openid ? groupConversation(openid) : conv
+          const said: string[] = []
+          const self = target === conv
+          const deps: CommandDeps = {
+            ...commandDeps(target, { sender: by.openid, mentions: [] }),
+            reply: async text => void said.push(text),
+            askChoice: () => Promise.reject(new Error('没有给参数，这里不能弹选择面板；把参数写全再试')),
+            // The agent ran it and knows; telling it again with the next message would read as the owner's doing.
+            ...(self ? { noteToAgent: () => {}, recordCommand: () => {} } : {}),
+          }
+          if (!(await dispatch(command, deps))) return reply(`Not run: ${command} is not a command.`, true)
+          log(`[${conv.key}] agent ran ${command}${openid ? ` on group ${openid.slice(0, 8)}` : ''}`)
+          const out = said.join('\n\n') || '(no reply)'
+          // dispatch reports a command that threw as a reply, in these words.
+          return reply(out, out.includes('执行出错'))
+        },
+      ),
+      tool(
         'qq_say',
         "Post text to this conversation's own QQ chat — the private chat, or this group. Only needed in a " +
           'turn started by a message from another agent: such a turn is silent, and what you write in it ' +
@@ -1666,7 +1729,11 @@ function deliver(from: Conversation, to: string, message: string): { text: strin
   if (groupOf(target)) target.lastTrigger = `会话留言（来自${conversationLabel(from.key)}）：${message}`.slice(0, 200)
   // See handleMessage: the seal waits for the message to reach the model.
   target.sealPending = target.streamOpen()
-  enqueue(target, withCommandLog(target, wrapped), [], 'agent')
+  const uuid = enqueue(target, withCommandLog(target, wrapped), [], 'agent')
+  target.fromOthers.add(uuid)
+  // Whatever the sender was carrying from the public travels with it: a
+  // stranger must not reach another group's op-only tools by being relayed.
+  if (from.publicInput()) target.fromPublic.add(uuid)
   ensureServing(target)
   const now = conversationStatus(to)
   log(`[${from.key}] delivered to ${to} at depth ${depth} (${was} → ${now})`)
@@ -1775,7 +1842,8 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
   const wrapped = wrapTurn({ source: { kind: 'private' }, speaker, at: Date.now(), text: said, attachments: listed })
   log(`inbound from ${msg.openid.slice(0, 8)}: ${msg.content.slice(0, 60)}${images.length ? ` (+${images.length} 图)` : ''}`)
   conv.chain = { id: randomId(), depth: 0, origin: { speaker, where: '私聊', text: said } }
-  enqueue(conv, withCommandLog(conv, wrapped), images)
+  const uuid = enqueue(conv, withCommandLog(conv, wrapped), images)
+  if (!speaker.isOwner) conv.fromOthers.add(uuid)
 }
 
 /** How a /compact ended. */
@@ -1978,6 +2046,7 @@ async function handleGroupMessage(msg: InboundGroupMessage): Promise<void> {
   supersedeQuestions(conv, msg.author.openid)
   const uuid = enqueue(conv, withCommandLog(conv, wrapped), images)
   if (route === 'public') conv.fromPublic.add(uuid)
+  if (!owner) conv.fromOthers.add(uuid)
   ensureServing(conv)
 }
 

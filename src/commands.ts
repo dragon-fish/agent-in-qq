@@ -1142,6 +1142,23 @@ async function groupInfoText(deps: CommandDeps): Promise<string> {
  * Run `text` as a command. Returns false when it is not one, so the caller can
  * pass it through to the agent.
  */
+/**
+ * Commands the agent may run for the owner through qq_command: the ones that
+ * only change settings. Left out on purpose: those that tear down the
+ * session the agent is running in (/clear, /resume, /cwd, /stop), /restart,
+ * which has qq_restart, and /mode and /model — a model raising its own
+ * permissions is the owner's call, typed by the owner.
+ */
+export const AGENT_COMMANDS = new Set(['op', 'nick', 'user', 'group', 'verbose', 'status', 'context', 'usage', 'version'])
+
+/** The command a slash text names, aliases resolved; null when it names none. */
+export function commandOf(text: string): string | null {
+  const m = /^\s*\/([a-z]+)\b/i.exec(text)
+  if (!m) return null
+  const key = m[1].toLowerCase()
+  return (registry.get(key) ?? aliasMap.get(key))?.name ?? null
+}
+
 export async function dispatch(text: string, deps: CommandDeps): Promise<boolean> {
   const m = /^\s*\/([a-z]+)(?:\s+([\s\S]*))?$/i.exec(text)
   if (!m) return false
