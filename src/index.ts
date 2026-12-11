@@ -38,6 +38,7 @@ import {
   type Origin,
   renderMentions,
   routeGroupMessage,
+  type GroupMemoryEntry,
   type Speaker,
   type TurnAttachment,
   stripNickname,
@@ -48,6 +49,9 @@ import {
   addNickname,
   addOp,
   BACKEND,
+  banUser,
+  isBanned,
+  unbanUser,
   type Attachment,
   buildApprovalKeyboard,
   buildAskKeyboard,
@@ -95,6 +99,7 @@ import {
   type InboundGroupMessage,
   type InboundMessage,
 } from './qq.js'
+import { COOLDOWN_MS, DAILY_LIMIT, Quota } from './quota.js'
 
 /**
  * How much of the work rides along with the answer.
@@ -499,6 +504,15 @@ class Conversation {
   qqName: string | null
   /** Groups only: the owner declared, with /group trust on, that only the owner and the owner's bots are in it. */
   trusted: boolean
+  /**
+   * Groups only: the owner opened it with /group open on, so anyone in it,
+   * not only ops, may wake the bot, within `quota`. Never true with `trusted`.
+   */
+  open: boolean
+  /** Groups only: entries the agent keeps with qq_group_memory, shown to it by `drainMemory`. */
+  memory: GroupMemoryEntry[]
+  /** The memory, as JSON, that the running session was last shown; null when it has been shown none. */
+  seenMemory: string | null = null
 
   /**
    * Set when the session is being closed for good rather than rebuilt: the
@@ -543,6 +557,24 @@ class Conversation {
    * its result and reports each `completed` after it; either settles one.
    */
   readonly owed = new Map<string, InputKind>()
+
+  /**
+   * Messages from members of the public, in an open group, by queue uuid.
+   * Only those still `owed` count: see `publicInput`.
+   */
+  readonly fromPublic = new Set<string>()
+
+  /**
+   * Whether a message from a member of the public is in the turn under way
+   * or waiting for one. The tools that change who is heard or what the group
+   * remembers refuse then: the latest message being an op's says nothing
+   * about which message the agent is acting on, since queued messages reach
+   * the model whenever it gets to them.
+   */
+  publicInput(): boolean {
+    for (const id of this.fromPublic) if (!this.owed.has(id)) this.fromPublic.delete(id)
+    return this.fromPublic.size > 0
+  }
   /** Who the turn under way answers, as Claude Code reports taking messages; cleared by its result. */
   turn: Record<InputKind, boolean> = { human: false, agent: false }
   /** When anything last happened here — a message in, or anything from the session. 0 for never. */
@@ -667,6 +699,8 @@ class Conversation {
     this.name = saved.name ?? null
     this.qqName = saved.qq_name ?? null
     this.trusted = saved.trusted ?? false
+    this.open = saved.open ?? false
+    this.memory = saved.memory ?? []
     // Armed once per process, here, and never again: the Conversation outlives
     // its sessions, so a group parked and resumed later is not told twice.
     this.restartNotice = saved.session_id ? startupNotice : null
@@ -762,6 +796,28 @@ class Conversation {
   setTrusted(trusted: boolean): void {
     this.trusted = trusted
     patchConversationState(this.key, { trusted })
+  }
+
+  setOpen(open: boolean): void {
+    this.open = open
+    patchConversationState(this.key, { open })
+  }
+
+  setMemory(memory: GroupMemoryEntry[]): void {
+    this.memory = memory
+    patchConversationState(this.key, { memory })
+  }
+
+  /**
+   * The group's memory, when the agent may not have it: nothing since this
+   * session began, since it was compacted, or since the memory changed.
+   * Marks it seen.
+   */
+  drainMemory(): GroupMemoryEntry[] | undefined {
+    const now = JSON.stringify(this.memory)
+    if (now === this.seenMemory || (this.seenMemory === null && !this.memory.length)) return undefined
+    this.seenMemory = now
+    return this.memory
   }
 }
 
@@ -926,9 +982,9 @@ function memberName(openid: string): string | null {
   return loadAccess().ops[openid] ?? history.nameOf(openid)
 }
 
-function memberRole(openid: string): 'owner' | 'op' | null {
+function memberRole(openid: string): 'owner' | 'op' | 'banned' | null {
   const access = loadAccess()
-  return isOwner(openid, access) ? 'owner' : isOp(openid, access) ? 'op' : null
+  return isOwner(openid, access) ? 'owner' : isOp(openid, access) ? 'op' : isBanned(openid, access) ? 'banned' : null
 }
 
 /** Attachments as text, so an image-only message is not a blank line in history. */
@@ -1017,7 +1073,10 @@ async function postQuestion(
  */
 function mayAnswer(q: { group: string | null; answerers: string[] }, click: ButtonClick): boolean {
   if (q.group === null) return click.group === null && isAllowed(click.openid)
-  return click.group === q.group && (isOwner(click.openid) || q.answerers.includes(click.openid))
+  return (
+    click.group === q.group &&
+    (isOwner(click.openid) || (q.answerers.includes(click.openid) && !isBanned(click.openid)))
+  )
 }
 
 /**
@@ -1327,13 +1386,16 @@ function qqToolsFor(conv: Conversation) {
         'qq_op_remove',
         "Take someone off the op list, so their @ no longer starts a turn with you in any group. " +
           "For an op who keeps asking for things that would harm the owner's property or " +
-          'reputation. The owner cannot be removed. The owner is told in private chat.',
+          'reputation. The owner cannot be removed. Refused unless an op started this turn and no message ' +
+          'from someone who is not an op is in it or waiting. The owner is told in private chat.',
         {
           member_openid: z.string().describe('The member_openid to remove'),
           reason: z.string().optional().describe('Why, in a sentence; passed on to the owner'),
         },
         async ({ member_openid, reason }) => {
           const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] })
+          const refused = guardedBy(conv)
+          if (refused) return { ...text(refused), isError: true }
           const name = loadAccess().ops[member_openid]
           const result = removeOp(member_openid)
           if (result === 'owner') return text('Refused: that is the owner, who is always an op.')
@@ -1349,6 +1411,75 @@ function qqToolsFor(conv: Conversation) {
             ).catch(err => log('op removal notice failed:', err))
           }
           return text(`Removed ${name ?? member_openid} from the op list.`)
+        },
+      ),
+      tool(
+        'qq_user_ban',
+        'Ban a member: nothing they do wakes you again in any group — @, quote, nickname or a tap on a ' +
+          'question — though their messages are still recorded, marked banned: true. For someone harassing ' +
+          'you or the group, or who keeps pressing for what you have refused. Neither the owner nor an op ' +
+          'can be banned this way, and only the owner can lift a ban. The owner is told in private chat.',
+        {
+          member_openid: z.string().describe('The member_openid to ban'),
+          reason: z.string().describe('Why, in a sentence; passed on to the owner'),
+        },
+        async ({ member_openid, reason }) => {
+          const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] })
+          const name = memberName(member_openid)
+          if (isOwner(member_openid)) return text('Refused: that is the owner.')
+          // Ops are the owner's to judge: qq_op_remove first, in a turn an op started.
+          if (isOp(member_openid)) return text('Refused: that is an op. Take them off the op list first, if you must.')
+          banUser(member_openid, name ?? '')
+          log(`[${conv.key}] agent banned ${member_openid}: ${reason}`)
+          const owner = operatorOpenid()
+          if (owner) {
+            await sendToQQ(
+              owner,
+              `⛔ agent 拉黑了 ${name ?? ''} \`${member_openid}\`${originNote(conv) ?? ''}\n理由：${reason}\n` +
+                `解除：\`/user unban ${member_openid}\``,
+              lastInboundMsgId.get(owner),
+            ).catch(err => log('ban notice failed:', err))
+          }
+          return text(`Banned ${name ?? member_openid}.`)
+        },
+      ),
+      tool(
+        'qq_group_memory',
+        "This group's memory: short notes you keep for it — its rules, the project's conventions, answers " +
+          'to questions that keep coming up. Shown to you as <group_memory> when a session starts, after ' +
+          "compaction and after a change; kept apart from Claude Code's own memory, which belongs to the " +
+          'working directory. add and remove work only in a turn the owner or an op started.',
+        {
+          action: z.enum(['list', 'add', 'remove']),
+          text: z.string().optional().describe('add: the note, one fact in a sentence or two'),
+          id: z.string().optional().describe('remove: the id of the entry'),
+        },
+        async ({ action, text: note, id }) => {
+          const reply = (t: string, isError = false) => ({ content: [{ type: 'text' as const, text: t }], isError })
+          if (!groupOf(conv)) return reply('Only a group has a group memory.', true)
+          const list = () =>
+            conv.memory.length ? conv.memory.map(e => jsonLine({ id: e.id, text: e.text })).join('\n') : '(empty)'
+          if (action === 'list') return reply(list())
+          const refused = guardedBy(conv)
+          if (refused) return reply(refused, true)
+          const by = conv.chain.origin!.speaker
+          if (action === 'remove') {
+            const kept = conv.memory.filter(e => e.id !== id)
+            if (kept.length === conv.memory.length) return reply(`No entry ${id}. Current:\n${list()}`, true)
+            conv.setMemory(kept)
+            return reply(`Removed ${id}.`)
+          }
+          const clean = note?.trim()
+          if (!clean) return reply('add needs text.', true)
+          const used = conv.memory.reduce((n, e) => n + e.text.length, 0)
+          if (used + clean.length > GROUP_MEMORY_LIMIT) {
+            return reply(`Full: ${used} of ${GROUP_MEMORY_LIMIT} characters used. Remove or merge entries first.`, true)
+          }
+          const entry = { id: randomId(4), text: clean, by: by.openid, at: Date.now() }
+          conv.setMemory([...conv.memory, entry])
+          // Written by the agent itself: no need to show it back.
+          conv.seenMemory = JSON.stringify(conv.memory)
+          return reply(`Added ${entry.id}.`)
         },
       ),
       tool(
@@ -1688,7 +1819,7 @@ function compactSession(conv: Conversation): Promise<CompactOutcome> | null {
  * says whether a QQ message (or the wake note) or another agent sent it; see
  * `Conversation.silent`.
  */
-function enqueue(conv: Conversation, text: string, images: FetchedImage[], from: InputKind = 'human'): void {
+function enqueue(conv: Conversation, text: string, images: FetchedImage[], from: InputKind = 'human'): string {
   conv.lastActivity = Date.now()
   conv.startFailed = false
   // Wanted again: a session someone is talking to is not parked when it finishes.
@@ -1700,6 +1831,7 @@ function enqueue(conv: Conversation, text: string, images: FetchedImage[], from:
   const uuid = conv.queue.push(images.length ? [...blocks, { type: 'text', text }] : text)
   conv.owed.set(uuid, from)
   if (conv.query instanceof CodexSession) conv.query.inputAvailable()
+  return uuid
 }
 
 /**
@@ -1754,11 +1886,35 @@ async function handleGroupMessage(msg: InboundGroupMessage): Promise<void> {
     : null
   const quotesMe = ownQuoted !== null
   const quotedRow = msg.quote ? (ownQuoted ?? byRef ?? history.byContent(msg.group, msg.quote.text)) : null
-  if (routeGroupMessage(msg, id => isOp(id, access), nicknames, quotesMe) !== 'trigger') {
+  // Looked up without creating it: an ordinary message must not open a
+  // conversation for every group the bot is in.
+  const open = loadConversationState(`${GROUP_PREFIX}${msg.group}`).open ?? false
+  const route = routeGroupMessage(msg, id => isOp(id, access), nicknames, quotesMe, {
+    open,
+    banned: id => isBanned(id, access),
+  })
+  if (route === 'history') {
     if (mentionsMe(msg) || quotesMe || (!msg.author.bot && stripNickname(msg.content, nicknames) !== null)) {
-      log(`${where}: addressed by non-op ${msg.author.openid.slice(0, 8)}, recorded only`)
+      const who = isBanned(msg.author.openid, access) ? 'banned member' : 'non-op'
+      log(`${where}: addressed by ${who} ${msg.author.openid.slice(0, 8)}, recorded only`)
     }
     return
+  }
+  if (route === 'public') {
+    const verdict = quota.take(msg.author.openid)
+    if (!verdict.ok) {
+      log(`${where}: ${msg.author.openid.slice(0, 8)} over the ${verdict.reason} limit${verdict.notify ? ', told' : ''}`)
+      if (verdict.notify) {
+        const text =
+          verdict.reason === 'cooldown'
+            ? `冷却中，${Math.ceil(verdict.waitMs / 1000)} 秒后再来。`
+            : `今天的 ${DAILY_LIMIT} 次用完了，明天再来。`
+        await groupChat(msg.group)
+          .send(`<@${msg.author.openid}> ${text}`)
+          .catch(err => log(`${where}: quota notice failed:`, err))
+      }
+      return
+    }
   }
 
   if (msg.author.bot) {
@@ -1794,7 +1950,7 @@ async function handleGroupMessage(msg: InboundGroupMessage): Promise<void> {
   const speaker: Speaker = { openid: msg.author.openid, name: msg.author.name, isOwner: owner, isBot: msg.author.bot }
   const label = groupLabel(msg.group)
   const wrapped = wrapTurn({
-    source: { kind: 'group', label, key: conv.key, trusted: conv.trusted },
+    source: { kind: 'group', label, key: conv.key, trusted: conv.trusted, open: conv.open },
     trigger:
       nickname !== null
         ? { kind: 'nickname', nickname }
@@ -1815,11 +1971,13 @@ async function handleGroupMessage(msg: InboundGroupMessage): Promise<void> {
     text: msg.content,
     mentions: msg.mentions,
     attachments: listed,
+    memory: conv.drainMemory(),
   })
   log(`${where}: trigger from ${msg.author.openid.slice(0, 8)}: ${msg.content.slice(0, 60)}`)
   conv.chain = { id: randomId(), depth: 0, origin: { speaker, where: `群 ${label}`, text: rendered } }
   supersedeQuestions(conv, msg.author.openid)
-  enqueue(conv, withCommandLog(conv, wrapped), images)
+  const uuid = enqueue(conv, withCommandLog(conv, wrapped), images)
+  if (route === 'public') conv.fromPublic.add(uuid)
   ensureServing(conv)
 }
 
@@ -1863,6 +2021,25 @@ function refreshGroupName(group: string): Promise<void> | null {
 
 /** Per group: how many bots in a row this bot has answered. */
 const botRounds = new BotRounds()
+/**
+ * Why a tool that changes who is heard, or what a group remembers, must
+ * refuse in this conversation now; null when it may go ahead. It needs an op
+ * behind the turn, and no member of the public's message in it or queued.
+ */
+function guardedBy(conv: Conversation): string | null {
+  const by = conv.chain.origin?.speaker
+  if (!by || !isOp(by.openid)) return 'Refused: only a turn the owner or an op started may do this.'
+  if (conv.publicInput()) {
+    return 'Refused: a message from someone who is not an op is in this turn or waiting for one. ' +
+      'Finish it first, then do this when an op asks again.'
+  }
+  return null
+}
+
+/** Characters a group's memory may hold in all; it rides in the context whenever it is shown. */
+const GROUP_MEMORY_LIMIT = 4000
+/** Turns left to members of the public in open groups; see quota.ts. */
+const quota = new Quota(join(STATE_DIR, 'quota.json'), log)
 
 /** Say, once, why this bot stopped answering bots here, and to whom. */
 async function announceBotPause(group: string): Promise<void> {
@@ -1972,6 +2149,10 @@ type ConversationState = {
   qq_name_checked_at?: number
   /** Groups only: set with /group trust; see `Conversation.trusted`. */
   trusted?: boolean
+  /** Groups only: set with /group open; see `Conversation.open`. */
+  open?: boolean
+  /** Groups only: kept by the agent with qq_group_memory. */
+  memory?: GroupMemoryEntry[]
 }
 
 /**
@@ -2114,6 +2295,8 @@ function commandDeps(conv: Conversation, origin: CommandOrigin): CommandDeps {
     setGroupName: name => conv.setName(name),
     trusted: () => conv.trusted,
     setTrusted: on => conv.setTrusted(on),
+    open: () => conv.open,
+    setOpen: on => conv.setOpen(on),
     groupInfo: async () => {
       const group = groupOf(conv)
       if (!group) throw new Error('not a group')
@@ -2130,6 +2313,9 @@ function commandDeps(conv: Conversation, origin: CommandOrigin): CommandDeps {
     listNicknames: () => loadAccess().nicknames,
     addNickname,
     removeNickname,
+    listBanned: () => Object.entries(loadAccess().banned).map(([openid, remark]) => ({ openid, remark })),
+    ban: banUser,
+    unban: unbanUser,
   }
 }
 
@@ -3314,6 +3500,7 @@ async function runSession(conv: Conversation): Promise<void> {
       log(`[${conv.key}] compact ${m.compact_result}${m.compact_error ? `: ${m.compact_error}` : ''}`)
       if (m.compact_result !== 'success') conv.compactWaiter?.({ ok: false, error: m.compact_error })
     } else if (m.type === 'system' && m.subtype === 'compact_boundary') {
+      conv.seenMemory = null
       conv.contextTokens = m.compact_metadata?.post_tokens ?? 0
       conv.compactWaiter?.({ ok: true, pre: m.compact_metadata?.pre_tokens, post: m.compact_metadata?.post_tokens })
     } else if (m.type === 'system' && m.subtype === 'background_tasks_changed') {
@@ -3702,6 +3889,11 @@ async function serve(conv: Conversation): Promise<void> {
     } catch (err) {
       log(`[${conv.key}] session ended with error:`, err)
     }
+    // The next session may resume this one or start fresh, and the two look
+    // alike from here: the group memory is shown again. Reset as the session
+    // ends, not as the next begins, or the message that wakes it would carry
+    // the memory and then have it marked unseen behind it.
+    conv.seenMemory = null
     if (BACKEND === 'codex') await conv.sealStream()
     conv.query = null
     if (conv.parking) {

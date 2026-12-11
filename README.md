@@ -26,7 +26,7 @@ Codex 的凭据和启动方式见[配置第二个 Codex bot](#配置第二个-co
   所以长任务不会把答案埋掉，也不额外花消息条数。`/verbose` 可切三档：完整过程 / 只报进度 / 只要答案
 - **审批**：人工审批发到主人私聊，点「允许」或「拒绝」。Claude 默认 `auto`。Codex 默认工作区可写，私聊和群聊均由 Codex 自动审核，可用 `/mode approval` 切换。
 - **提问**：agent 需要你拿主意时，可以通过 `qq_ask` 推一组按钮。
-- **斜杠指令**：`/ping` `/help` `/stop` `/clear` `/compact` `/context` `/usage` `/model` `/mode` `/verbose` `/resume` `/cwd` `/status` `/version` `/op` `/nick` `/group` `/restart`。
+- **斜杠指令**：`/ping` `/help` `/stop` `/clear` `/compact` `/context` `/usage` `/model` `/mode` `/verbose` `/resume` `/cwd` `/status` `/version` `/op` `/nick` `/user` `/group` `/restart`。
   `/ping` 空闲时回复 `pong`；有发送流时结束旧流并回复 `re-streaming`，后续输出走新流，模型任务继续。
   `/ping 任意参数` 在没有发送流时，还会完整重发最近一条已完成的正文（不含思考和工具日志，按对话缓存，重启后清空）。
   `/restart [--delay 秒数] [附言]`（别名 `/reload`）重启进程、加载新代码，默认立即，延迟允许 0–300 的整数秒。只限主人私聊，并且必须以服务方式运行（launchd 或 Windows 计划任务）。
@@ -55,6 +55,9 @@ Codex 的凭据和启动方式见[配置第二个 Codex bot](#配置第二个-co
   （`QQ_GROUP_CONCURRENCY`），多出的排队；空闲 30 分钟（`QQ_GROUP_IDLE_MINUTES`）自动关闭，下次按 session id 接回。
   群名自动从 QQ 取，`/group name set` 可自定义，`/group info` 看群信息；`/group trust on` 标记只有主人和主人
   自己 bot 的群，只有这样的群里 agent 才谈主人的私事和本机细节。
+  `/group open on` 开放一个群：任何人都能叫 bot，非 op 每人每分钟 1 次、每天 10 次（所有开放群共用，计数在
+  `quota.json`），超额由 bridge 直接回一句；`/user ban` 拉黑的人在哪里都叫不动 bot，agent 也能用 `qq_user_ban` 拉黑。
+  每个群有自己的群记忆（`qq_group_memory`，只有主人或 op 唤醒的轮次能改），新会话、压缩后、改动后注入一次。
   群里所有消息（含其他 bot 的）存进本地 `history.db` 保留 30 天，agent 用 `qq_group_history` 查。群附件保存文件名和
   下载链接；触发消息带附件时，图片直接内联给 agent，所有附件的链接也一并给出，供它按需下载。
   群消息不能流式，每段文字写完就发一条；`MEDIA:` 照样能发文件。bot 之间连续来回超过 6 轮、

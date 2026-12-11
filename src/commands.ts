@@ -93,6 +93,9 @@ export type CommandDeps = {
   /** Whether the owner declared this group to hold only the owner and the owner's bots. */
   trusted(): boolean
   setTrusted(on: boolean): void
+  /** Whether anyone in this group, not only ops, may wake the bot, within a per-person limit. */
+  open(): boolean
+  setOpen(on: boolean): void
   /**
    * QQ's group info and this bot's state in the group, each the parsed
    * response or, when the lookup failed, why.
@@ -106,6 +109,9 @@ export type CommandDeps = {
   removeNickname(nickname: string): 'removed' | 'absent'
   addOp(openid: string, remark: string): 'added' | 'updated' | 'owner'
   removeOp(openid: string): 'removed' | 'owner' | 'absent'
+  listBanned(): { openid: string; remark: string }[]
+  ban(openid: string, remark: string): 'added' | 'updated' | 'owner'
+  unban(openid: string): 'removed' | 'absent'
 }
 
 /** A chat kind, and also the only one a command may be limited to. */
@@ -865,13 +871,13 @@ register(
   {
     name: 'group',
     scope: 'group',
-    usage: '/group name [set [群名]] | trust [on|off] | info',
+    usage: '/group name [set [群名]] | trust [on|off] | open [on|off] | info',
     summary: '这个群的名字和信息',
     async run(arg, deps) {
       const usage =
         '用法：`/group name` 查看群名，`/group name set <群名>` 自定义群名，' +
         '`/group name set` 清除自定义，`/group trust on|off` 标记这个群是否只有主人和主人自己的 bot，' +
-        '`/group info` 查看群信息'
+        '`/group open on|off` 让群里任何人都能叫我，`/group info` 查看群信息'
       const [, rawSub = '', rest = ''] = /^(\S*)\s*([\s\S]*)$/.exec(arg) ?? []
       const sub = rawSub.toLowerCase()
 
@@ -890,6 +896,10 @@ register(
           return
         }
         const on = value === 'on'
+        if (on && deps.open()) {
+          await deps.reply('这个群是开放的，任何人都能叫我，不能再标记为可信。先 `/group open off`。')
+          return
+        }
         deps.setTrusted(on)
         deps.noteToAgent(
           on
@@ -897,6 +907,30 @@ register(
             : '主人取消了这个群的可信标记：群里可能有别人。',
         )
         await deps.reply(`${on ? '已把这个群标记为可信' : '已取消这个群的可信标记'}。${TRUST_MEANING}`)
+        return
+      }
+      if (sub === 'open') {
+        const value = rest.trim().toLowerCase()
+        if (!value) {
+          await deps.reply(`这个群${deps.open() ? '已' : '未'}开放。${OPEN_MEANING}`)
+          return
+        }
+        if (value !== 'on' && value !== 'off') {
+          await deps.reply(usage)
+          return
+        }
+        const on = value === 'on'
+        if (on && deps.trusted()) {
+          await deps.reply('这个群标记为可信（只有主人和主人的 bot），开放会让别人进来。先 `/group trust off`。')
+          return
+        }
+        deps.setOpen(on)
+        deps.noteToAgent(
+          on
+            ? '主人把这个群设为开放：群里任何人都能叫你，不是 op 的人每人每分钟 1 次、每天 10 次。'
+            : '主人关闭了这个群的开放：又只有 op 能叫你了。',
+        )
+        await deps.reply(`${on ? '已开放这个群' : '已关闭这个群的开放'}。${OPEN_MEANING}`)
         return
       }
       if (sub !== 'name') {
@@ -970,6 +1004,51 @@ register(
   },
 
   {
+    name: 'user',
+    usage: '/user ban|unban|list [<@成员|id>] [备注]',
+    summary: '拉黑：被拉黑的人在哪里都叫不动我',
+    async run(arg, deps) {
+      if (!deps.senderIsOwner()) {
+        await deps.reply('只有主人能管理黑名单。')
+        return
+      }
+      const [, rawSub = '', rest = ''] = /^(\S*)\s*([\s\S]*)$/.exec(arg) ?? []
+      const sub = rawSub.toLowerCase() || 'list'
+
+      if (sub === 'list' || sub === 'ls') {
+        const banned = deps.listBanned()
+        const lines = ['**黑名单**（消息照常记进历史，但 @、引用、昵称、按钮都不理）']
+        if (banned.length) for (const b of banned) lines.push(`- ${b.remark || '（无备注）'} \`${b.openid}\``)
+        else lines.push('', '（空）')
+        await deps.reply(lines.join('\n'))
+        return
+      }
+
+      const target = /^<@!?([A-Za-z0-9]+)>\s*([\s\S]*)$/.exec(rest) ?? /^([A-Za-z0-9]{16,})\s*([\s\S]*)$/.exec(rest)
+      if ((sub !== 'ban' && sub !== 'unban') || !target) {
+        await deps.reply('用法：`/user ban <@成员|id> [备注]`、`/user unban <@成员|id>`、`/user list`')
+        return
+      }
+      const [, id, tail] = target
+
+      if (sub === 'ban') {
+        const remark = tail.trim() || deps.nameOf(id) || ''
+        const result = deps.ban(id, remark)
+        if (result === 'owner') {
+          await deps.reply('不能拉黑主人。')
+          return
+        }
+        deps.noteToAgent(`主人拉黑了 ${remark || id}（${id}）。`)
+        await deps.reply(`${result === 'added' ? '已拉黑' : '已更新'}：${remark || id}（\`${id}\`）。是 op 的话也一并移出了。`)
+        return
+      }
+      const result = deps.unban(id)
+      if (result === 'removed') deps.noteToAgent(`主人解除了对 ${id} 的拉黑。`)
+      await deps.reply(result === 'removed' ? `已解除拉黑 \`${id}\`。` : `\`${id}\` 不在黑名单里。`)
+    },
+  },
+
+  {
     name: 'version',
     aliases: ['v', 'ver'],
     usage: '/version',
@@ -998,6 +1077,10 @@ const TRUST_MEANING =
   '可信的群里 agent 可以谈主人的私事和本机细节（路径、主机、账号等），用于主人自己的 bot 之间交接；' +
   '不可信的群里一律不谈，主人问也不谈。凭据和密钥在哪里都不输出。'
 
+const OPEN_MEANING =
+  '开放的群里任何人都能 @、引用或用昵称叫我（bot 仍只认 op），不是 op 的人每人每分钟 1 次、每天 10 次，所有开放群共用；' +
+  '被 `/user ban` 的人在哪里都叫不动我。'
+
 const NAME_SOURCE = {
   owner: '主人设置的名字',
   qq: 'QQ 上的群名',
@@ -1019,6 +1102,7 @@ async function groupInfoText(deps: CommandDeps): Promise<string> {
     '**群信息**',
     `显示名：${shown.name}（${NAME_SOURCE[shown.source]}）`,
     `可信：${deps.trusted() ? '是' : '否'}（\`/group trust on|off\`）`,
+    `开放：${deps.open() ? '是' : '否'}（\`/group open on|off\`）`,
   ]
   if (typeof info === 'string') lines.push(`群资料：查询失败（${info}）`)
   else {
