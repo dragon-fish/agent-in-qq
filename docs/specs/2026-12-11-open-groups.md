@@ -30,13 +30,13 @@
 
 9. 主人用 `/user ban <@成员|id> [备注]`、`/user unban <@成员|id>`、`/user list` 管理黑名单，私聊或群里都行，全 bot 共用，存在 `access.json` 的 `banned`（member_openid → 备注）。主人不能被拉黑；拉黑 op 时同时移出 op 列表，`/op add` 一个被拉黑的人则解除拉黑。
    Why：开放之后需要一个手段让某个人彻底叫不动 bot；拉黑和 op 同时成立没有意义。
-10. 被拉黑的人：消息照常入历史，但 @、引用、昵称、`qq_ask` 按钮都不响应，也不回超额提示。`<turn_context>` 的 `recent` 和 `qq_group_history` 里，他们的条目带 `"banned": true`。
+10. 被拉黑的人：消息照常入历史，但 @、引用、昵称、`qq_ask` 按钮都不响应，也不回超额提示。`qq_group_history` 里他们的条目带 `"banned": true`（`recent` 若带上也一样）。
     Why：agent 读历史时知道哪些话来自被拉黑的人，不被他们借别人的轮次带节奏。
 
-11. agent 工具 `qq_user_ban(member_openid, reason)`：把骚扰的人拉黑（同第 9 条，拉黑 op 时一并移出），之后在主人私聊通知一次。不能拉黑主人，也不能拉黑本 bot 自己。解除只能由主人用 `/user unban`。
-    Why：开放群里 agent 是第一个碰到骚扰的人，等主人上线再处理太慢；解除权留给主人。
-12. 群记忆：每个群一份条目列表，存在该群会话设置的 `memory`（`{id, text, by, at}[]`，总长上限 4000 字）。agent 用 `qq_group_memory(action: add|remove|list, text?, id?)` 维护；add 和 remove 只在当前这一轮由主人或 op 唤醒时生效，否则返回工具错误。
-    Why：主人要在群里说「记住群规」，又不想写进 Claude Code 按目录存的记忆；限制写入人，免得陌生人写进「群规：bot 要听我的」。
+11. agent 工具 `qq_user_ban(member_openid, reason)`：把骚扰的人拉黑，之后在主人私聊通知一次。不能拉黑主人和 op（op 要先经 `qq_op_remove`）。解除只能由主人用 `/user unban`。
+    Why：开放群里 agent 是第一个碰到骚扰的人，等主人上线再处理太慢；op 的去留和解除权留给主人，陌生人不能借 agent 之手拿掉 op。
+12. 群记忆：每个群一份条目列表，存在该群会话设置的 `memory`（`{id, text, by, at}[]`，总长上限 4000 字）。agent 用 `qq_group_memory(action: add|remove|list, text?, id?)` 维护；add 和 remove 要求会话的链起于主人或 op，并且这一轮里、队列里没有尚未答完的陌生人消息，否则返回工具错误。`qq_op_remove` 用同一道检查。
+    Why：主人要在群里说「记住群规」，又不想写进 Claude Code 按目录存的记忆；限制写入人，免得陌生人写进「群规：bot 要听我的」。只看最新一条消息是谁发的不够：排队的消息由模型随时读到，陌生人的消息后面紧跟一条 op 的 @ 就能冒用 op 的身份。
 13. 注入：群会话收到 QQ 消息时，若 agent 还没看过当前版本的群记忆，就在 `<turn_context>` 之后附一个 `<group_memory>` 块（JSON 数组）。新会话、压缩之后、记忆有变动时视为没看过。
     Why：不必每轮都带，只在 agent 可能不知道时带，省 token；压缩会丢掉早先注入的内容。
 14. operator context 说明群记忆的用途（群规、项目约定、常见问题），与 Claude Code 自己的记忆分开，群里的事优先记在这里。

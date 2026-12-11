@@ -557,6 +557,24 @@ class Conversation {
    * its result and reports each `completed` after it; either settles one.
    */
   readonly owed = new Map<string, InputKind>()
+
+  /**
+   * Messages from members of the public, in an open group, by queue uuid.
+   * Only those still `owed` count: see `publicInput`.
+   */
+  readonly fromPublic = new Set<string>()
+
+  /**
+   * Whether a message from a member of the public is in the turn under way
+   * or waiting for one. The tools that change who is heard or what the group
+   * remembers refuse then: the latest message being an op's says nothing
+   * about which message the agent is acting on, since queued messages reach
+   * the model whenever it gets to them.
+   */
+  publicInput(): boolean {
+    for (const id of this.fromPublic) if (!this.owed.has(id)) this.fromPublic.delete(id)
+    return this.fromPublic.size > 0
+  }
   /** Who the turn under way answers, as Claude Code reports taking messages; cleared by its result. */
   turn: Record<InputKind, boolean> = { human: false, agent: false }
   /** When anything last happened here — a message in, or anything from the session. 0 for never. */
@@ -1368,13 +1386,16 @@ function qqToolsFor(conv: Conversation) {
         'qq_op_remove',
         "Take someone off the op list, so their @ no longer starts a turn with you in any group. " +
           "For an op who keeps asking for things that would harm the owner's property or " +
-          'reputation. The owner cannot be removed. The owner is told in private chat.',
+          'reputation. The owner cannot be removed. Refused unless an op started this turn and no message ' +
+          'from someone who is not an op is in it or waiting. The owner is told in private chat.',
         {
           member_openid: z.string().describe('The member_openid to remove'),
           reason: z.string().optional().describe('Why, in a sentence; passed on to the owner'),
         },
         async ({ member_openid, reason }) => {
           const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] })
+          const refused = guardedBy(conv)
+          if (refused) return { ...text(refused), isError: true }
           const name = loadAccess().ops[member_openid]
           const result = removeOp(member_openid)
           if (result === 'owner') return text('Refused: that is the owner, who is always an op.')
@@ -1396,9 +1417,8 @@ function qqToolsFor(conv: Conversation) {
         'qq_user_ban',
         'Ban a member: nothing they do wakes you again in any group — @, quote, nickname or a tap on a ' +
           'question — though their messages are still recorded, marked banned: true. For someone harassing ' +
-          'you or the group, or who keeps pressing for what you have refused. An op banned also leaves the ' +
-          'op list. The owner cannot be banned, and only the owner can lift a ban. The owner is told in ' +
-          'private chat.',
+          'you or the group, or who keeps pressing for what you have refused. Neither the owner nor an op ' +
+          'can be banned this way, and only the owner can lift a ban. The owner is told in private chat.',
         {
           member_openid: z.string().describe('The member_openid to ban'),
           reason: z.string().describe('Why, in a sentence; passed on to the owner'),
@@ -1406,7 +1426,10 @@ function qqToolsFor(conv: Conversation) {
         async ({ member_openid, reason }) => {
           const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] })
           const name = memberName(member_openid)
-          if (banUser(member_openid, name ?? '') === 'owner') return text('Refused: that is the owner.')
+          if (isOwner(member_openid)) return text('Refused: that is the owner.')
+          // Ops are the owner's to judge: qq_op_remove first, in a turn an op started.
+          if (isOp(member_openid)) return text('Refused: that is an op. Take them off the op list first, if you must.')
+          banUser(member_openid, name ?? '')
           log(`[${conv.key}] agent banned ${member_openid}: ${reason}`)
           const owner = operatorOpenid()
           if (owner) {
@@ -1437,10 +1460,9 @@ function qqToolsFor(conv: Conversation) {
           const list = () =>
             conv.memory.length ? conv.memory.map(e => jsonLine({ id: e.id, text: e.text })).join('\n') : '(empty)'
           if (action === 'list') return reply(list())
-          const by = conv.chain.origin?.speaker
-          if (!by || !isOp(by.openid)) {
-            return reply('Refused: only a turn the owner or an op started may change the group memory.', true)
-          }
+          const refused = guardedBy(conv)
+          if (refused) return reply(refused, true)
+          const by = conv.chain.origin!.speaker
           if (action === 'remove') {
             const kept = conv.memory.filter(e => e.id !== id)
             if (kept.length === conv.memory.length) return reply(`No entry ${id}. Current:\n${list()}`, true)
@@ -1797,7 +1819,7 @@ function compactSession(conv: Conversation): Promise<CompactOutcome> | null {
  * says whether a QQ message (or the wake note) or another agent sent it; see
  * `Conversation.silent`.
  */
-function enqueue(conv: Conversation, text: string, images: FetchedImage[], from: InputKind = 'human'): void {
+function enqueue(conv: Conversation, text: string, images: FetchedImage[], from: InputKind = 'human'): string {
   conv.lastActivity = Date.now()
   conv.startFailed = false
   // Wanted again: a session someone is talking to is not parked when it finishes.
@@ -1809,6 +1831,7 @@ function enqueue(conv: Conversation, text: string, images: FetchedImage[], from:
   const uuid = conv.queue.push(images.length ? [...blocks, { type: 'text', text }] : text)
   conv.owed.set(uuid, from)
   if (conv.query instanceof CodexSession) conv.query.inputAvailable()
+  return uuid
 }
 
 /**
@@ -1953,7 +1976,8 @@ async function handleGroupMessage(msg: InboundGroupMessage): Promise<void> {
   log(`${where}: trigger from ${msg.author.openid.slice(0, 8)}: ${msg.content.slice(0, 60)}`)
   conv.chain = { id: randomId(), depth: 0, origin: { speaker, where: `群 ${label}`, text: rendered } }
   supersedeQuestions(conv, msg.author.openid)
-  enqueue(conv, withCommandLog(conv, wrapped), images)
+  const uuid = enqueue(conv, withCommandLog(conv, wrapped), images)
+  if (route === 'public') conv.fromPublic.add(uuid)
   ensureServing(conv)
 }
 
@@ -1997,10 +2021,25 @@ function refreshGroupName(group: string): Promise<void> | null {
 
 /** Per group: how many bots in a row this bot has answered. */
 const botRounds = new BotRounds()
+/**
+ * Why a tool that changes who is heard, or what a group remembers, must
+ * refuse in this conversation now; null when it may go ahead. It needs an op
+ * behind the turn, and no member of the public's message in it or queued.
+ */
+function guardedBy(conv: Conversation): string | null {
+  const by = conv.chain.origin?.speaker
+  if (!by || !isOp(by.openid)) return 'Refused: only a turn the owner or an op started may do this.'
+  if (conv.publicInput()) {
+    return 'Refused: a message from someone who is not an op is in this turn or waiting for one. ' +
+      'Finish it first, then do this when an op asks again.'
+  }
+  return null
+}
+
 /** Characters a group's memory may hold in all; it rides in the context whenever it is shown. */
 const GROUP_MEMORY_LIMIT = 4000
 /** Turns left to members of the public in open groups; see quota.ts. */
-const quota = new Quota(join(STATE_DIR, 'quota.json'))
+const quota = new Quota(join(STATE_DIR, 'quota.json'), log)
 
 /** Say, once, why this bot stopped answering bots here, and to whom. */
 async function announceBotPause(group: string): Promise<void> {
@@ -3845,14 +3884,16 @@ async function serve(conv: Conversation): Promise<void> {
   let told = false
   while (true) {
     conv.sessionStarted = false
-    // A session resumed after parking may still hold it, but one starting
-    // fresh does not, and the two look alike from here: show it again.
-    conv.seenMemory = null
     try {
       await runSession(conv)
     } catch (err) {
       log(`[${conv.key}] session ended with error:`, err)
     }
+    // The next session may resume this one or start fresh, and the two look
+    // alike from here: the group memory is shown again. Reset as the session
+    // ends, not as the next begins, or the message that wakes it would carry
+    // the memory and then have it marked unseen behind it.
+    conv.seenMemory = null
     if (BACKEND === 'codex') await conv.sealStream()
     conv.query = null
     if (conv.parking) {

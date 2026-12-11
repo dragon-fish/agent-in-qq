@@ -79,7 +79,7 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
   与可信互斥：可信群不能开放，开放群不能标可信。`<turn_context>` 的 `source` 带 `open: true`；发言人不是 op 时另带
   一条 `public` 提示（与 `privacy` 同理，每轮放在问题旁边）。operator context 有一节非 op 守则。
 - **黑名单**：存在 `access.json` 的 `banned`（member_openid → 备注），全 bot 共用。`/user ban <@成员|id> [备注]`、
-  `/user unban`、`/user list`，只有主人能用。agent 工具 `qq_user_ban` 也能拉黑，并私聊通知主人；不能拉黑主人，
+  `/user unban`、`/user list`，只有主人能用。agent 工具 `qq_user_ban` 也能拉黑，并私聊通知主人；不能拉黑主人和 op，
   解除只有主人能做。拉黑 op 时一并移出 op 列表，`/op add` 一个被拉黑的人则解除拉黑。被拉黑的人消息照常入历史，
   `recent` 和 `qq_group_history` 里带 `banned: true`；@、引用、昵称和 `qq_ask` 按钮都不响应。
 
@@ -134,7 +134,7 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
 ## 群记忆
 
 - 每个群一份条目列表，存在该群会话设置的 `memory`（`{id, text, by, at}[]`，总长上限 4000 字）。agent 用
-  `qq_group_memory(action: list|add|remove)` 维护；add / remove 只在会话当前的链起于主人或 op 时生效（`conv.chain.origin`）。
+  `qq_group_memory(action: list|add|remove)` 维护；add / remove 要求会话当前的链起于主人或 op（`conv.chain.origin`），且没有未答完的陌生人消息（`Conversation.publicInput`）；`qq_op_remove` 同样检查。
 - 群里的触发消息在 `<turn_context>` 之后带 `<group_memory>` 块（JSON 数组），只在 agent 可能没看过当前版本时带：
   会话（新开或 park 后恢复）开始、Claude Code 压缩之后、记忆有变动。agent 自己 add 的不回显。Codex 的压缩不重置。
 

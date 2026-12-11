@@ -5,7 +5,7 @@
  * Kept on disk: counts held in memory would let anyone reset their day by
  * waiting for the bridge to restart, which it does often.
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 
 export const COOLDOWN_MS = 60_000
 export const DAILY_LIMIT = 10
@@ -34,21 +34,30 @@ export function beijingDay(ms: number): string {
 }
 
 export class Quota {
-  constructor(private readonly file: string) {}
+  constructor(
+    private readonly file: string,
+    private readonly log: (...args: unknown[]) => void = () => {},
+  ) {}
 
   private load(): Record<string, Entry> {
     if (!existsSync(this.file)) return {}
     try {
       return JSON.parse(readFileSync(this.file, 'utf8'))
-    } catch {
+    } catch (err) {
+      // Written by rename, so this is damage from outside; starting over is
+      // all that is left, but not silently.
+      this.log('quota.json unreadable, counts start over:', err)
       return {}
     }
   }
 
-  private save(all: Record<string, Entry>, today: string): void {
+  private save(all: Record<string, Entry>, today: string, now: number): void {
     // Yesterday's entries count for nothing once their cooldown is over.
-    for (const [id, e] of Object.entries(all)) if (e.day !== today) delete all[id]
-    writeFileSync(this.file, JSON.stringify(all), { mode: 0o600 })
+    for (const [id, e] of Object.entries(all)) if (e.day !== today && now - e.last >= COOLDOWN_MS) delete all[id]
+    // Whole or not at all: a torn file would hand everyone a fresh day.
+    const tmp = `${this.file}.tmp`
+    writeFileSync(tmp, JSON.stringify(all), { mode: 0o600 })
+    renameSync(tmp, this.file)
   }
 
   /** Spend one turn for `openid` if allowed. A refusal is not counted. */
@@ -70,7 +79,7 @@ export class Quota {
       verdict = { ok: true, left: DAILY_LIMIT - e.count }
     }
     all[openid] = e
-    this.save(all, today)
+    this.save(all, today, now)
     return verdict
   }
 }

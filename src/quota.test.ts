@@ -28,3 +28,11 @@ test('the daily limit survives a new instance and resets at Beijing midnight', (
   // 00:00 Beijing next day is 16:00 UTC today.
   assert.equal(new Quota(file).take('a', Date.UTC(2026, 11, 11, 16)).ok, true)
 })
+
+test('the cooldown holds across Beijing midnight', () => {
+  const q = fresh()
+  const midnight = Date.UTC(2026, 11, 11, 16)
+  assert.equal(q.take('a', midnight - 30_000).ok, true)
+  assert.equal(q.take('b', midnight + 5_000).ok, true)
+  assert.equal(q.take('a', midnight + 5_000).ok, false)
+})
