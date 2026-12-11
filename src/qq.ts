@@ -109,6 +109,11 @@ export type Access = {
    * message from an op opens with one. Bot-wide: shared by every group.
    */
   nicknames: string[]
+  /**
+   * Members nothing they do wakes the bot, member_openid → remark. Their
+   * messages are still recorded. Never holds the owner, nor anyone on `ops`.
+   */
+  banned: Record<string, string>
 }
 
 export const PAIRING_TTL_MS = 10 * 60 * 1000
@@ -118,6 +123,7 @@ export function loadAccess(): Access {
   try {
     const raw = JSON.parse(readFileSync(ACCESS_FILE, 'utf8')) as Partial<Access>
     const ops = typeof raw.ops === 'object' && raw.ops ? raw.ops : {}
+    const banned = typeof raw.banned === 'object' && raw.banned ? raw.banned : {}
     return {
       policy: raw.policy === 'open' ? 'open' : 'allowlist',
       allowed: Array.isArray(raw.allowed) ? raw.allowed.filter(x => typeof x === 'string') : [],
@@ -125,10 +131,11 @@ export function loadAccess(): Access {
         typeof raw.pending === 'object' && raw.pending ? (raw.pending as Record<string, Pending>) : {},
       ops: Object.fromEntries(Object.entries(ops).filter(([, v]) => typeof v === 'string')),
       nicknames: Array.isArray(raw.nicknames) ? raw.nicknames.filter(x => typeof x === 'string' && x) : [],
+      banned: Object.fromEntries(Object.entries(banned).filter(([, v]) => typeof v === 'string')),
     }
   } catch (err) {
     if (existsSync(ACCESS_FILE)) log('access.json unreadable, denying all:', err)
-    return { policy: 'allowlist', allowed: [], pending: {}, ops: {}, nicknames: [] }
+    return { policy: 'allowlist', allowed: [], pending: {}, ops: {}, nicknames: [], banned: {} }
   }
 }
 
@@ -161,12 +168,41 @@ export function isOp(openid: string, access = loadAccess()): boolean {
   return isOwner(openid, access) || Object.hasOwn(access.ops, openid)
 }
 
+export function isBanned(openid: string, access = loadAccess()): boolean {
+  return Object.hasOwn(access.banned, openid)
+}
+
+/**
+ * Ban a member, or update the remark of one already banned. An op banned is
+ * taken off the op list as well: an op nobody can hear is no op. The owner
+ * is refused.
+ */
+export function banUser(openid: string, remark: string): 'added' | 'updated' | 'owner' {
+  const access = loadAccess()
+  if (isOwner(openid, access)) return 'owner'
+  const existed = Object.hasOwn(access.banned, openid)
+  access.banned[openid] = remark
+  delete access.ops[openid]
+  saveAccess(access)
+  return existed ? 'updated' : 'added'
+}
+
+export function unbanUser(openid: string): 'removed' | 'absent' {
+  const access = loadAccess()
+  if (!Object.hasOwn(access.banned, openid)) return 'absent'
+  delete access.banned[openid]
+  saveAccess(access)
+  return 'removed'
+}
+
 /** Add or rename an op. The owner is refused: listing them would make them removable. */
 export function addOp(openid: string, remark: string): 'added' | 'updated' | 'owner' {
   const access = loadAccess()
   if (isOwner(openid, access)) return 'owner'
   const existed = Object.hasOwn(access.ops, openid)
   access.ops[openid] = remark
+  // Making someone an op is the owner hearing them again.
+  delete access.banned[openid]
   saveAccess(access)
   return existed ? 'updated' : 'added'
 }

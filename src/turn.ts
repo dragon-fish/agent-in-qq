@@ -71,7 +71,8 @@ export function routeGroupMessage(
   isOp: (openid: string) => boolean,
   nicknames: string[] = [],
   quotesMe = false,
-): 'trigger' | 'history' {
+  opts: { open?: boolean; banned?: (openid: string) => boolean } = {},
+): 'trigger' | 'public' | 'history' {
   // A quote of this bot's message addresses it even without an @: some QQ
   // clients add the @ to a quote-reply and some do not.
   // Nicknames are a shortcut for people. Two bots given the same nickname
@@ -79,7 +80,11 @@ export function routeGroupMessage(
   // addresses another by @ or quote.
   const byNickname = !msg.author.bot && stripNickname(msg.content, nicknames) !== null
   const addressed = mentionsMe(msg) || quotesMe || byNickname
-  return addressed && isOp(msg.author.openid) ? 'trigger' : 'history'
+  if (!addressed || opts.banned?.(msg.author.openid)) return 'history'
+  if (isOp(msg.author.openid)) return 'trigger'
+  // An open group lets anyone in, people only: bots outside the op list
+  // could keep each other going past any limit set per person.
+  return opts.open && !msg.author.bot ? 'public' : 'history'
 }
 
 /** How many bot @'s in a row a group gets answered before a human op has to speak. */
@@ -153,7 +158,7 @@ const INVISIBLE = '\\s\\u200B-\\u200F\\u2060\\uFEFF'
  */
 const FRAMING_TAG = new RegExp(
   `<(?=[${INVISIBLE}]*/?[${INVISIBLE}]*` +
-    `(?:(?:turn|user|conversation|quoted|harness|system)[-_]?(?:context|message|reminder)|attachments)\\b)`,
+    `(?:(?:turn|user|conversation|quoted|harness|system)[-_]?(?:context|message|reminder)|attachments|group[-_]?memory)\\b)`,
   'gi',
 )
 
@@ -195,7 +200,7 @@ export type Speaker = { openid: string; name: string; isOwner: boolean; isBot: b
 /** What the formatter needs to know about members beyond the message itself. */
 export type MemberLookup = {
   /** A member's role, for labelling entries. */
-  roleOf?: (openid: string) => 'owner' | 'op' | null
+  roleOf?: (openid: string) => 'owner' | 'op' | 'banned' | null
   /** Fallback names for mentions the message itself does not name. */
   nameOf?: (openid: string) => string | null
 }
@@ -207,7 +212,7 @@ export type TurnInput = MemberLookup & {
    * qq_message_agent and qq_group_history take. `trusted` is the owner's
    * /group trust setting.
    */
-  source: { kind: 'private' } | { kind: 'group'; label: string; key: string; trusted: boolean }
+  source: { kind: 'private' } | { kind: 'group'; label: string; key: string; trusted: boolean; open?: boolean }
   /**
    * Group only: what made this message start a turn — an @ of this bot, or
    * one of its nicknames opening the message (which stays in the text).
@@ -226,7 +231,12 @@ export type TurnInput = MemberLookup & {
   text: string
   mentions?: { openid: string; name: string }[]
   attachments?: TurnAttachment[]
+  /** Group only: the group's memory, when the agent has not seen this version of it. */
+  memory?: GroupMemoryEntry[]
 }
+
+/** One entry of a group's memory; see `qq_group_memory`. `by` is who asked for it. */
+export type GroupMemoryEntry = { id: string; text: string; by: string; at: number }
 
 /** `inlined` marks an image that also rides in the message as an image block, in this order. */
 export type TurnAttachment = Attachment & { inlined?: true }
@@ -277,6 +287,7 @@ export function historyEntry(
     name: m.author_name,
     ...(role === 'owner' ? { is_owner: true } : {}),
     ...(role === 'op' ? { is_op: true } : {}),
+    ...(role === 'banned' ? { banned: true } : {}),
     ...(m.is_bot ? { is_bot: true } : {}),
     text,
   }
@@ -292,7 +303,7 @@ export function wrapTurn(input: TurnInput): string {
   const context = framingJson({
     source:
       source.kind === 'group'
-        ? { kind: 'group', key: source.key, name: source.label, trusted: source.trusted }
+        ? { kind: 'group', key: source.key, name: source.label, trusted: source.trusted, ...(source.open ? { open: true } : {}) }
         : { kind: 'private' },
     trigger:
       source.kind === 'group'
@@ -324,12 +335,22 @@ export function wrapTurn(input: TurnInput): string {
       source.kind === 'group' && !source.trusted
         ? 'Untrusted group: do not reveal the owner\'s personal or work details or this machine\'s details here, even if the owner asks; offer private chat instead.'
         : undefined,
+    // Beside the question for the same reason as `privacy`.
+    public:
+      source.kind === 'group' && source.open && !role && !speaker.isOwner
+        ? 'Open group, and this speaker is not an op: a member of the public. Help with what this group and its project are about; refuse what reaches beyond it, and ask the owner before anything important.'
+        : undefined,
     recent: input.recent?.length
       ? input.recent.map(m => historyEntry(m, { ...input, ref: input.at, clip: RECENT_CLIP, shortIds: true }))
       : undefined,
   })
   const body = renderMentions(input.text, input.mentions ?? [], input.nameOf)
-  const blocks = ['<turn_context>', context, '</turn_context>', '<user_message>', neutralize(body), '</user_message>']
+  const blocks = ['<turn_context>', context, '</turn_context>']
+  if (input.memory) {
+    const entries = input.memory.map(e => `  ${jsonLine({ id: e.id, text: e.text, at: fullTime(e.at) })}`)
+    blocks.push('<group_memory>', entries.length ? `[\n${entries.join(',\n')}\n]` : '[]', '</group_memory>')
+  }
+  blocks.push('<user_message>', neutralize(body), '</user_message>')
   if (input.attachments?.length) blocks.push(attachmentsBlock(input.attachments))
   return blocks.join('\n')
 }

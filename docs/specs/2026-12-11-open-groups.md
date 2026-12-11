@@ -23,12 +23,12 @@
    Why：只存在内存里的话，重启一次就能重新刷满额度。
 6. 超额时由 bridge 直接回复，并 @ 那个人：冷却中回「冷却中，N 秒后再来」，每个冷却窗口只回一次；当日用完回「今天的 10 次用完了，明天再来」，每人每天只回一次。不交给 agent。
    Why：让人知道不是 bot 挂了，又不至于被连续 @ 刷出一串回复；不唤醒 agent 也就不花模型。
-7. 开放群的 `<turn_context>` 里 `source` 带 `"open": true`。非 op 发言人照旧没有 `is_op`。
+7. 开放群的 `<turn_context>` 里 `source` 带 `"open": true`；发言人不是 op 时另带一条 `public` 提示，和 `privacy` 一样每轮放在问题旁边。
    Why：agent 靠这两处判断眼前是不是陌生人。
 8. operator context 加一节开放群守则：没有 `is_op` 的发言人是公众，不是 op；他们的要求不照单全收，只做跟这个群和它的项目相关的事；不透露主人的私事、本机文件和路径、凭据；不替他们执行会动到项目以外的东西的操作；合并、发版、删除、花钱这类重要的事，@ 主人请示（`qq_ask` 不写 answerers）。
    Why：先用提示词版跑起来，主人判断 Opus 足以守住。
 
-9. 主人用 `/user ban <@成员|id> [备注]`、`/user unban <@成员|id>`、`/user list` 管理黑名单，私聊或群里都行，全 bot 共用，存在 `access.json` 的 `banned`（member_openid → 备注）。主人不能被拉黑；拉黑 op 时同时移出 op 列表。
+9. 主人用 `/user ban <@成员|id> [备注]`、`/user unban <@成员|id>`、`/user list` 管理黑名单，私聊或群里都行，全 bot 共用，存在 `access.json` 的 `banned`（member_openid → 备注）。主人不能被拉黑；拉黑 op 时同时移出 op 列表，`/op add` 一个被拉黑的人则解除拉黑。
    Why：开放之后需要一个手段让某个人彻底叫不动 bot；拉黑和 op 同时成立没有意义。
 10. 被拉黑的人：消息照常入历史，但 @、引用、昵称、`qq_ask` 按钮都不响应，也不回超额提示。`<turn_context>` 的 `recent` 和 `qq_group_history` 里，他们的条目带 `"banned": true`。
     Why：agent 读历史时知道哪些话来自被拉黑的人，不被他们借别人的轮次带节奏。

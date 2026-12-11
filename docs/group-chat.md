@@ -75,6 +75,13 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
   不可信的群里不谈主人的私事和本机细节（路径、主机、服务器、账号、凭据、公司与工作细节、全局指令或记忆的内容），
   主人在群里问也不谈，改提议去私聊；可信的群（主人声明只有主人和主人自己的 bot）可以谈，比如在主人的几台 bridge
   之间交接工作。凭据和密钥在哪里都不输出。私聊不受影响。
+- **开放群**：`/group open on|off`（只在群里、只有主人能用，默认 off），存在该群会话设置的 `open`，`/group info` 也显示。
+  与可信互斥：可信群不能开放，开放群不能标可信。`<turn_context>` 的 `source` 带 `open: true`；发言人不是 op 时另带
+  一条 `public` 提示（与 `privacy` 同理，每轮放在问题旁边）。operator context 有一节非 op 守则。
+- **黑名单**：存在 `access.json` 的 `banned`（member_openid → 备注），全 bot 共用。`/user ban <@成员|id> [备注]`、
+  `/user unban`、`/user list`，只有主人能用。agent 工具 `qq_user_ban` 也能拉黑，并私聊通知主人；不能拉黑主人，
+  解除只有主人能做。拉黑 op 时一并移出 op 列表，`/op add` 一个被拉黑的人则解除拉黑。被拉黑的人消息照常入历史，
+  `recent` 和 `qq_group_history` 里带 `banned: true`；@、引用、昵称和 `qq_ask` 按钮都不响应。
 
 ## 触发
 
@@ -82,7 +89,10 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
 - op 的群消息以某个昵称**开头** → 等同 @。昵称后可跟空白或 `，,：:、` 作分隔，也可以不跟；多个昵称都匹配时取
   最长的；不区分大小写。昵称留在 `<user_message>` 里，`<turn_context>` 的 `trigger` 注明是哪个昵称；只有解析主人的斜杠命令时
   才去掉它（`小克m /cwd ~/x` 照常执行 /cwd）。句中出现昵称不算。
-- 非 op 的 @ 或昵称、所有没叫本 bot 的消息 → 只入历史，不触发。
+- 开放群里，非 op 的真人 @、引用或用昵称叫本 bot → 先过限额（`src/quota.ts`）：每人两次之间至少 60 秒、每天至多 10 次，
+  北京时间零点换日，按 member_openid 计、所有开放群共用，存在状态目录的 `quota.json`。被拒的不计数；bridge 直接
+  @ 对方回一句（冷却中每个窗口一次，当日用完每天一次），不交给 agent。非 op 的 bot 在开放群里也不触发。
+- 其他非 op 的 @ 或昵称、被拉黑的人、所有没叫本 bot 的消息 → 只入历史，不触发。
 - bot 连续触发超过 6 轮（中间没有人类 op 在该群说话，@ 与否都算）→ 第 7 条起不再回应 bot，并在群里 @ 主人一次；
   人类 op 说话即清零。计数只在内存里。
 
@@ -120,6 +130,13 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
   可用的命令，私聊面板列全部（含 `/group`）；别名不进面板。
 - 改 bridge、重启 bridge 只在私聊里做（提示词约束）。唤醒便条只有私聊的 `wake.md`，只投给私聊会话；
   重启后群会话不主动发言，等下次被触发或收到会话留言时恢复，那一轮附带重启提示。
+
+## 群记忆
+
+- 每个群一份条目列表，存在该群会话设置的 `memory`（`{id, text, by, at}[]`，总长上限 4000 字）。agent 用
+  `qq_group_memory(action: list|add|remove)` 维护；add / remove 只在会话当前的链起于主人或 op 时生效（`conv.chain.origin`）。
+- 群里的触发消息在 `<turn_context>` 之后带 `<group_memory>` 块（JSON 数组），只在 agent 可能没看过当前版本时带：
+  会话（新开或 park 后恢复）开始、Claude Code 压缩之后、记忆有变动。agent 自己 add 的不回显。Codex 的压缩不重置。
 
 ## 群名
 
@@ -209,7 +226,7 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
   对应条目标 `"inlined": true`，顺序一致；agent 要原文件时按 `url` 下载，链接失效时请发送者重发。
 - 历史条目的 `text` 截 200 字。
 - `<user_message>` 和会话留言正文是纯文本，其中像框架标签的 `<`（`turn_context` / `user_message` /
-  `conversation_message` / `quoted_message` / `system-reminder` / `harness-reminder` / `attachments`，斜杠前后有空白或不可见字符、
+  `conversation_message` / `quoted_message` / `system-reminder` / `harness-reminder` / `attachments` / `group_memory`，斜杠前后有空白或不可见字符、
   大小写、`-` `_` 有无都算）改成全角 `＜`。
 - `<quoted_message>` 未实现，见「待验证」。
 
