@@ -14,7 +14,7 @@ import { FINAL, FinalMarkerSplitter, stripFinalMarker } from './final-marker.js'
 import { createSdkMcpServer, listSessions, query, tool, type SDKUserMessage as ClaudeUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { checkCodex, CodexSession, initialCodexApprovalMode, initialCodexMode, listCodexSessions, type CodexApprovalMode } from './codex.js'
 import { z } from 'zod'
-import { buildHead, dispatch, panelEntries, type CommandDeps } from './commands.js'
+import { AGENT_COMMANDS, buildHead, commandOf, dispatch, panelEntries, type CommandDeps } from './commands.js'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir, uptime } from 'node:os'
@@ -1480,6 +1480,49 @@ function qqToolsFor(conv: Conversation) {
           // Written by the agent itself: no need to show it back.
           conv.seenMemory = JSON.stringify(conv.memory)
           return reply(`Added ${entry.id}.`)
+        },
+      ),
+      tool(
+        'qq_command',
+        "Run one of the bridge's slash commands for the owner, so they can ask in their own words instead of " +
+          'typing it: ' + [...AGENT_COMMANDS].map(c => `/${c}`).join(' ') + '. Give the command as the owner ' +
+          'would type it, with every argument — it cannot show a picker — and a member as their member_openid ' +
+          "(/op add <openid> remark). Its reply comes back as this tool's result; tell the owner what changed. " +
+          'Acts on this conversation, or on the group named by `group`. Only in a turn the owner started, ' +
+          'with no message from anyone else in it or waiting.',
+        {
+          command: z.string().describe('The slash command, e.g. "/group open on"'),
+          group: z.string().optional().describe("Another group's openid or conversation key to act on"),
+        },
+        async ({ command, group }) => {
+          const reply = (t: string, isError = false) => ({ content: [{ type: 'text' as const, text: t }], isError })
+          const by = conv.chain.origin?.speaker
+          if (!by || !isOwner(by.openid)) return reply('Refused: only a turn the owner started may run commands.', true)
+          if (conv.publicInput()) {
+            return reply('Refused: a message from someone else is in this turn or waiting for one.', true)
+          }
+          const name = commandOf(command)
+          if (!name) return reply(`Not a command: ${command}`, true)
+          if (!AGENT_COMMANDS.has(name)) {
+            return reply(`/${name} is the owner's to type; ask them to send it themselves.`, true)
+          }
+          const openid = group?.startsWith(GROUP_PREFIX) ? group.slice(GROUP_PREFIX.length) : group
+          if (openid && !history.groups().some(g => g.group_openid === openid)) {
+            return reply(`No group ${openid} on record. Known: ${history.groups().map(g => `${g.group_openid} ${groupLabel(g.group_openid)}`).join(', ') || '(none)'}`, true)
+          }
+          const target = openid ? groupConversation(openid) : conv
+          const said: string[] = []
+          const self = target === conv
+          const deps: CommandDeps = {
+            ...commandDeps(target, { sender: by.openid, mentions: [] }),
+            reply: async text => void said.push(text),
+            askChoice: () => Promise.reject(new Error('没有给参数，这里不能弹选择面板；把参数写全再试')),
+            // The agent ran it and knows; telling it again with the next message would read as the owner's doing.
+            ...(self ? { noteToAgent: () => {}, recordCommand: () => {} } : {}),
+          }
+          await dispatch(command, deps)
+          log(`[${conv.key}] agent ran ${command}${openid ? ` on group ${openid.slice(0, 8)}` : ''}`)
+          return reply(said.join('\n\n') || '(no reply)')
         },
       ),
       tool(

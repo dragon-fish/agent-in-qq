@@ -63,6 +63,10 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
 
 - **私聊**：只认 `access.json` 的 `allowed`（主人）。白名单非空时，陌生人私聊不回复、不记录；只有白名单为空
   （首次安装）时才发配对码。
+- **agent 代跑指令**：工具 `qq_command(command, group?)` 让 agent 替主人跑只改设置的指令（`/op` `/nick` `/user`
+  `/group` `/verbose` `/status` `/context` `/usage` `/version`，见 `AGENT_COMMANDS`）。只在链起于主人、且没有未答完的
+  陌生人消息时可用；指令回复作为工具结果返回，不发到聊天。拆会话的（`/clear` `/resume` `/cwd` `/stop`）、`/restart`
+  和 `/mode` `/model` 不开放。`group` 可指定历史库里有记录的另一个群。
 - **群聊 op 列表**：存在 `access.json` 的 `ops`（member_openid → 备注名）。主人永远视为 op，不必也不能写进列表。
   - `/op add <@成员|id> [备注]`、`/op remove <@成员|id>`、`/op list`：只有主人能用，私聊或群里都行。
   - agent 工具 `qq_op_remove`：agent 可把某人移出 op 列表；不能移除主人。
