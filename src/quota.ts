@@ -1,6 +1,9 @@
 /**
- * How often someone who is not an op may wake the bot in an open group: one
- * turn a minute, ten a day, per member_openid, shared by every open group.
+ * How often someone who is not an op may wake the bot in an open group, per
+ * member_openid, shared by every open group. What is counted is a session: a
+ * wake, plus up to three follow-ups within fifteen minutes of it, costs one.
+ * A new session waits a minute after the last wake; a follow-up ten seconds.
+ * Ten sessions a day, or fifty for someone the owner marked a friend.
  *
  * Kept on disk: counts held in memory would let anyone reset their day by
  * waiting for the bridge to restart, which it does often.
@@ -9,6 +12,10 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 
 export const COOLDOWN_MS = 60_000
 export const DAILY_LIMIT = 10
+export const FRIEND_DAILY_LIMIT = 50
+export const SESSION_MS = 15 * 60_000
+export const SESSION_FOLLOW_UPS = 3
+export const FOLLOW_UP_GAP_MS = 10_000
 
 type Entry = {
   /** When the last accepted turn started. */
@@ -16,6 +23,8 @@ type Entry = {
   /** The Beijing calendar day `count` belongs to. */
   day: string
   count: number
+  /** The session under way: when it began, and how many follow-ups it has had. */
+  session?: { start: number; followUps: number }
   /** `last` of the cooldown window a refusal was already sent for. */
   warnedWindow?: number
   /** The day a daily-limit refusal was already sent on. */
@@ -23,7 +32,8 @@ type Entry = {
 }
 
 export type Verdict =
-  | { ok: true; left: number }
+  /** `left` is sessions left today; `followUp` when this wake rode on the session under way. */
+  | { ok: true; left: number; followUp: boolean }
   /** `notify` is true once per window or day: later refusals go unanswered. */
   | { ok: false; reason: 'cooldown'; waitMs: number; notify: boolean }
   | { ok: false; reason: 'daily'; notify: boolean }
@@ -60,14 +70,23 @@ export class Quota {
     renameSync(tmp, this.file)
   }
 
-  /** Spend one turn for `openid` if allowed. A refusal is not counted. */
-  take(openid: string, now = Date.now()): Verdict {
+  /** Spend a wake for `openid` if allowed, against `limit` sessions a day. A refusal is not counted. */
+  take(openid: string, now = Date.now(), limit = DAILY_LIMIT): Verdict {
     const all = this.load()
     const today = beijingDay(now)
     const prev = all[openid]
     const e: Entry = prev && prev.day === today ? prev : { last: prev?.last ?? 0, day: today, count: 0 }
+    const s = e.session
+    const inSession = s !== undefined && now - s.start < SESSION_MS && s.followUps < SESSION_FOLLOW_UPS
     let verdict: Verdict
-    if (e.count >= DAILY_LIMIT) {
+    if (inSession && now - e.last >= FOLLOW_UP_GAP_MS) {
+      s.followUps++
+      e.last = now
+      verdict = { ok: true, left: Math.max(0, limit - e.count), followUp: true }
+    } else if (inSession) {
+      verdict = { ok: false, reason: 'cooldown', waitMs: FOLLOW_UP_GAP_MS - (now - e.last), notify: e.warnedWindow !== e.last }
+      e.warnedWindow = e.last
+    } else if (e.count >= limit) {
       verdict = { ok: false, reason: 'daily', notify: e.warnedDay !== today }
       e.warnedDay = today
     } else if (now - e.last < COOLDOWN_MS) {
@@ -76,7 +95,8 @@ export class Quota {
     } else {
       e.last = now
       e.count++
-      verdict = { ok: true, left: DAILY_LIMIT - e.count }
+      e.session = { start: now, followUps: 0 }
+      verdict = { ok: true, left: limit - e.count, followUp: false }
     }
     all[openid] = e
     this.save(all, today, now)

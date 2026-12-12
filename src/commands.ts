@@ -112,6 +112,9 @@ export type CommandDeps = {
   listBanned(): { openid: string; remark: string }[]
   ban(openid: string, remark: string): 'added' | 'updated' | 'owner'
   unban(openid: string): 'removed' | 'absent'
+  listFriends(): { openid: string; remark: string }[]
+  befriend(openid: string, remark: string): 'added' | 'updated' | 'banned'
+  unfriend(openid: string): 'removed' | 'absent'
 }
 
 /** A chat kind, and also the only one a command may be limited to. */
@@ -368,18 +371,28 @@ register(
   {
     name: 'help',
     aliases: ['h'],
-    usage: '/help',
-    summary: '显示本条',
-    async run(_arg, deps) {
-      const lines = ['**可用指令**']
+    usage: '/help [指令]',
+    summary: '列出指令；带指令名时看它的用法',
+    async run(arg, deps) {
+      const name = arg.trim().replace(/^\//, '').toLowerCase()
+      if (name) {
+        const c = registry.get(name) ?? aliasMap.get(name)
+        if (!c) {
+          await deps.reply(`没有 \`/${name}\` 这个指令，\`/help\` 看全部。`)
+          return
+        }
+        const lines = [`**/${c.name}** — ${c.summary}`, `用法：\`${c.usage}\``]
+        if (c.aliases?.length) lines.push(`别名：${c.aliases.map(a => `\`/${a}\``).join('、')}`)
+        if (c.scope) lines.push(c.scope === 'private' ? '只能在私聊里用。' : '只能在群里用。')
+        await deps.reply(lines.join('\n'))
+        return
+      }
+      // Names only, one line each: the full usage made this a wall of text on
+      // a phone. `/help <指令>` has the rest.
+      const lines = ['**可用指令**（`/help <指令>` 看用法）']
       for (const c of registry.values()) {
         if (!usableIn(c, deps.where())) continue
-        // The command panel lists real names only, so this is where an alias
-        // becomes findable at all. Bulleted because a long entry wraps on a
-        // phone, and without the bullet the tail of one command reads as the
-        // start of the next.
-        const alt = c.aliases?.length ? ` (${c.aliases.map(a => `\`/${a}\``).join(', ')})` : ''
-        lines.push(`- \`${c.usage}\`${alt} — ${c.summary}`)
+        lines.push(`- \`/${c.name}\` ${c.summary}`)
       }
       lines.push('', `其余消息都直接发给 ${deps.backend === 'codex' ? 'Codex' : 'Claude Code'}。`)
       await deps.reply(lines.join('\n'))
@@ -927,7 +940,7 @@ register(
         deps.setOpen(on)
         deps.noteToAgent(
           on
-            ? '主人把这个群设为开放：群里任何人都能叫你，不是 op 的人每人每分钟 1 次、每天 10 次。'
+            ? '主人把这个群设为开放：群里任何人都能叫你，不是 op 的人每次唤醒后 15 分钟内可追问 3 次、只算 1 次，每天 10 次（熟人 50 次）。'
             : '主人关闭了这个群的开放：又只有 op 能叫你了。',
         )
         await deps.reply(`${on ? '已开放这个群' : '已关闭这个群的开放'}。${OPEN_MEANING}`)
@@ -1005,8 +1018,8 @@ register(
 
   {
     name: 'user',
-    usage: '/user ban|unban|list [<@成员|id>] [备注]',
-    summary: '拉黑：被拉黑的人在哪里都叫不动我',
+    usage: '/user ban|unban|friend|unfriend|list [<@成员|id>] [备注]',
+    summary: '拉黑或设为熟人（熟人在开放群里额度更宽）',
     async run(arg, deps) {
       if (!deps.senderIsOwner()) {
         await deps.reply('只有主人能管理黑名单。')
@@ -1017,19 +1030,44 @@ register(
 
       if (sub === 'list' || sub === 'ls') {
         const banned = deps.listBanned()
+        const friends = deps.listFriends()
         const lines = ['**黑名单**（消息照常记进历史，但 @、引用、昵称、按钮都不理）']
         if (banned.length) for (const b of banned) lines.push(`- ${b.remark || '（无备注）'} \`${b.openid}\``)
-        else lines.push('', '（空）')
+        else lines.push('（空）')
+        lines.push('', '**熟人**（开放群里额度更宽）')
+        if (friends.length) for (const f of friends) lines.push(`- ${f.remark || '（无备注）'} \`${f.openid}\``)
+        else lines.push('（空）')
         await deps.reply(lines.join('\n'))
         return
       }
 
       const target = /^<@!?([A-Za-z0-9]+)>\s*([\s\S]*)$/.exec(rest) ?? /^([A-Za-z0-9]{16,})\s*([\s\S]*)$/.exec(rest)
-      if ((sub !== 'ban' && sub !== 'unban') || !target) {
-        await deps.reply('用法：`/user ban <@成员|id> [备注]`、`/user unban <@成员|id>`、`/user list`')
+      if (!['ban', 'unban', 'friend', 'unfriend'].includes(sub) || !target) {
+        await deps.reply(
+          '用法：`/user ban <@成员|id> [备注]`、`/user unban <@成员|id>`、' +
+            '`/user friend <@成员|id> [备注]`、`/user unfriend <@成员|id>`、`/user list`',
+        )
         return
       }
       const [, id, tail] = target
+
+      if (sub === 'friend') {
+        const remark = tail.trim() || deps.nameOf(id) || ''
+        const result = deps.befriend(id, remark)
+        if (result === 'banned') {
+          await deps.reply(`\`${id}\` 在黑名单里，先 \`/user unban\`。`)
+          return
+        }
+        await deps.reply(
+          `${result === 'added' ? '已设为熟人' : '已更新熟人'}：${remark || id}（\`${id}\`）。`,
+        )
+        return
+      }
+      if (sub === 'unfriend') {
+        const result = deps.unfriend(id)
+        await deps.reply(result === 'removed' ? `已取消熟人 \`${id}\`。` : `\`${id}\` 不是熟人。`)
+        return
+      }
 
       if (sub === 'ban') {
         const remark = tail.trim() || deps.nameOf(id) || ''
@@ -1078,7 +1116,7 @@ const TRUST_MEANING =
   '不可信的群里一律不谈，主人问也不谈。凭据和密钥在哪里都不输出。'
 
 const OPEN_MEANING =
-  '开放的群里任何人都能 @、引用或用昵称叫我（bot 仍只认 op），不是 op 的人每人每分钟 1 次、每天 10 次，所有开放群共用；' +
+  '开放的群里任何人都能 @、引用或用昵称叫我（bot 仍只认 op），不是 op 的人有使用额度（熟人更宽），所有开放群共用；' +
   '被 `/user ban` 的人在哪里都叫不动我。'
 
 const NAME_SOURCE = {

@@ -114,6 +114,11 @@ export type Access = {
    * messages are still recorded. Never holds the owner, nor anyone on `ops`.
    */
   banned: Record<string, string>
+  /**
+   * Members the owner marked as friends, member_openid → remark: in an open
+   * group they get more turns a day than the public. Never holds the banned.
+   */
+  friends: Record<string, string>
 }
 
 export const PAIRING_TTL_MS = 10 * 60 * 1000
@@ -124,6 +129,7 @@ export function loadAccess(): Access {
     const raw = JSON.parse(readFileSync(ACCESS_FILE, 'utf8')) as Partial<Access>
     const ops = typeof raw.ops === 'object' && raw.ops ? raw.ops : {}
     const banned = typeof raw.banned === 'object' && raw.banned ? raw.banned : {}
+    const friends = typeof raw.friends === 'object' && raw.friends ? raw.friends : {}
     return {
       policy: raw.policy === 'open' ? 'open' : 'allowlist',
       allowed: Array.isArray(raw.allowed) ? raw.allowed.filter(x => typeof x === 'string') : [],
@@ -132,10 +138,11 @@ export function loadAccess(): Access {
       ops: Object.fromEntries(Object.entries(ops).filter(([, v]) => typeof v === 'string')),
       nicknames: Array.isArray(raw.nicknames) ? raw.nicknames.filter(x => typeof x === 'string' && x) : [],
       banned: Object.fromEntries(Object.entries(banned).filter(([, v]) => typeof v === 'string')),
+      friends: Object.fromEntries(Object.entries(friends).filter(([, v]) => typeof v === 'string')),
     }
   } catch (err) {
     if (existsSync(ACCESS_FILE)) log('access.json unreadable, denying all:', err)
-    return { policy: 'allowlist', allowed: [], pending: {}, ops: {}, nicknames: [], banned: {} }
+    return { policy: 'allowlist', allowed: [], pending: {}, ops: {}, nicknames: [], banned: {}, friends: {} }
   }
 }
 
@@ -183,8 +190,31 @@ export function banUser(openid: string, remark: string): 'added' | 'updated' | '
   const existed = Object.hasOwn(access.banned, openid)
   access.banned[openid] = remark
   delete access.ops[openid]
+  delete access.friends[openid]
   saveAccess(access)
   return existed ? 'updated' : 'added'
+}
+
+export function isFriend(openid: string, access = loadAccess()): boolean {
+  return Object.hasOwn(access.friends, openid)
+}
+
+/** Mark a friend, or rename one. A banned member is refused: the ban is lifted first, on purpose. */
+export function befriend(openid: string, remark: string): 'added' | 'updated' | 'banned' {
+  const access = loadAccess()
+  if (Object.hasOwn(access.banned, openid)) return 'banned'
+  const existed = Object.hasOwn(access.friends, openid)
+  access.friends[openid] = remark
+  saveAccess(access)
+  return existed ? 'updated' : 'added'
+}
+
+export function unfriend(openid: string): 'removed' | 'absent' {
+  const access = loadAccess()
+  if (!Object.hasOwn(access.friends, openid)) return 'absent'
+  delete access.friends[openid]
+  saveAccess(access)
+  return 'removed'
 }
 
 export function unbanUser(openid: string): 'removed' | 'absent' {
