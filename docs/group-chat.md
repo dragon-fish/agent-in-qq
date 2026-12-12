@@ -83,7 +83,7 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
   与可信互斥：可信群不能开放，开放群不能标可信。`<turn_context>` 的 `source` 带 `open: true`；发言人不是 op 时另带
   一条 `public` 提示（与 `privacy` 同理，每轮放在问题旁边）。operator context 有一节非 op 守则。
 - **黑名单**：存在 `access.json` 的 `banned`（member_openid → 备注），全 bot 共用。`/user ban <@成员|id> [备注]`、
-  `/user unban`、`/user list`，只有主人能用。agent 工具 `qq_user_ban` 也能拉黑，并私聊通知主人；不能拉黑主人和 op，
+  `/user unban`、`/user list`，只有主人能用。`/user friend|unfriend` 管熟人（`access.json` 的 `friends`），拉黑时一并取消熟人。agent 工具 `qq_user_ban` 也能拉黑，并私聊通知主人；不能拉黑主人和 op，
   解除只有主人能做。拉黑 op 时一并移出 op 列表，`/op add` 一个被拉黑的人则解除拉黑。被拉黑的人消息照常入历史，
   `recent` 和 `qq_group_history` 里带 `banned: true`；@、引用、昵称和 `qq_ask` 按钮都不响应。
 
@@ -93,7 +93,7 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
 - op 的群消息以某个昵称**开头** → 等同 @。昵称后可跟空白或 `，,：:、` 作分隔，也可以不跟；多个昵称都匹配时取
   最长的；不区分大小写。昵称留在 `<user_message>` 里，`<turn_context>` 的 `trigger` 注明是哪个昵称；只有解析主人的斜杠命令时
   才去掉它（`小克m /cwd ~/x` 照常执行 /cwd）。句中出现昵称不算。
-- 开放群里，非 op 的真人 @、引用或用昵称叫本 bot → 先过限额（`src/quota.ts`）：每人两次之间至少 60 秒、每天至多 10 次，
+- 开放群里，非 op 的真人 @、引用或用昵称叫本 bot → 先过限额（`src/quota.ts`）：按会话计，一次唤醒加其后 15 分钟内至多 3 次追问算一次；追问间隔至少 10 秒，开新会话离上次唤醒至少 60 秒；每天至多 10 次，`/user friend` 设的熟人 50 次，
   北京时间零点换日，按 member_openid 计、所有开放群共用，存在状态目录的 `quota.json`。被拒的不计数；bridge 直接
   @ 对方回一句（冷却中每个窗口一次，当日用完每天一次），不交给 agent。非 op 的 bot 在开放群里也不触发。
 - 其他非 op 的 @ 或昵称、被拉黑的人、所有没叫本 bot 的消息 → 只入历史，不触发。

@@ -50,8 +50,11 @@ import {
   addOp,
   BACKEND,
   banUser,
+  befriend,
   isBanned,
+  isFriend,
   unbanUser,
+  unfriend,
   type Attachment,
   buildApprovalKeyboard,
   buildAskKeyboard,
@@ -99,7 +102,7 @@ import {
   type InboundGroupMessage,
   type InboundMessage,
 } from './qq.js'
-import { COOLDOWN_MS, DAILY_LIMIT, Quota } from './quota.js'
+import { DAILY_LIMIT, FRIEND_DAILY_LIMIT, Quota } from './quota.js'
 
 /**
  * How much of the work rides along with the answer.
@@ -1969,14 +1972,15 @@ async function handleGroupMessage(msg: InboundGroupMessage): Promise<void> {
     return
   }
   if (route === 'public') {
-    const verdict = quota.take(msg.author.openid)
+    const limit = isFriend(msg.author.openid, access) ? FRIEND_DAILY_LIMIT : DAILY_LIMIT
+    const verdict = quota.take(msg.author.openid, Date.now(), limit)
     if (!verdict.ok) {
       log(`${where}: ${msg.author.openid.slice(0, 8)} over the ${verdict.reason} limit${verdict.notify ? ', told' : ''}`)
       if (verdict.notify) {
         const text =
           verdict.reason === 'cooldown'
             ? `冷却中，${Math.ceil(verdict.waitMs / 1000)} 秒后再来。`
-            : `今天的 ${DAILY_LIMIT} 次用完了，明天再来。`
+            : `今天的 ${limit} 次用完了，明天再来。`
         await groupChat(msg.group)
           .send(`<@${msg.author.openid}> ${text}`)
           .catch(err => log(`${where}: quota notice failed:`, err))
@@ -2385,6 +2389,9 @@ function commandDeps(conv: Conversation, origin: CommandOrigin): CommandDeps {
     listBanned: () => Object.entries(loadAccess().banned).map(([openid, remark]) => ({ openid, remark })),
     ban: banUser,
     unban: unbanUser,
+    listFriends: () => Object.entries(loadAccess().friends).map(([openid, remark]) => ({ openid, remark })),
+    befriend,
+    unfriend,
   }
 }
 

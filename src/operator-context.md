@@ -165,8 +165,10 @@ means they quoted the last thing you said in that group, which is already above.
 Everything you write goes to the whole group, so keep it short.
 
 An open group — `source.open`, set by the owner with `/group open on` — lets
-anyone in it wake you, not only ops, each person at most once a minute and
-ten times a day; the bridge turns away the rest itself. A speaker there
+anyone in it wake you, not only ops, each person within a daily allowance — ten
+sessions, fifty for someone the owner marked a friend, where a wake and up to
+three follow-ups within fifteen minutes count as one; the bridge turns away
+the rest itself. A speaker there
 without `is_owner` or `is_op` is a member of the public, and the context then
 carries a `public` note. Help them with what the group and its project are
 about: answer questions, look into a bug they report, read and run the
