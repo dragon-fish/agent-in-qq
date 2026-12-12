@@ -371,18 +371,28 @@ register(
   {
     name: 'help',
     aliases: ['h'],
-    usage: '/help',
-    summary: '显示本条',
-    async run(_arg, deps) {
-      const lines = ['**可用指令**']
+    usage: '/help [指令]',
+    summary: '列出指令；带指令名时看它的用法',
+    async run(arg, deps) {
+      const name = arg.trim().replace(/^\//, '').toLowerCase()
+      if (name) {
+        const c = registry.get(name) ?? aliasMap.get(name)
+        if (!c) {
+          await deps.reply(`没有 \`/${name}\` 这个指令，\`/help\` 看全部。`)
+          return
+        }
+        const lines = [`**/${c.name}** — ${c.summary}`, `用法：\`${c.usage}\``]
+        if (c.aliases?.length) lines.push(`别名：${c.aliases.map(a => `\`/${a}\``).join('、')}`)
+        if (c.scope) lines.push(c.scope === 'private' ? '只能在私聊里用。' : '只能在群里用。')
+        await deps.reply(lines.join('\n'))
+        return
+      }
+      // Names only, one line each: the full usage made this a wall of text on
+      // a phone. `/help <指令>` has the rest.
+      const lines = ['**可用指令**（`/help <指令>` 看用法）']
       for (const c of registry.values()) {
         if (!usableIn(c, deps.where())) continue
-        // The command panel lists real names only, so this is where an alias
-        // becomes findable at all. Bulleted because a long entry wraps on a
-        // phone, and without the bullet the tail of one command reads as the
-        // start of the next.
-        const alt = c.aliases?.length ? ` (${c.aliases.map(a => `\`/${a}\``).join(', ')})` : ''
-        lines.push(`- \`${c.usage}\`${alt} — ${c.summary}`)
+        lines.push(`- \`/${c.name}\` ${c.summary}`)
       }
       lines.push('', `其余消息都直接发给 ${deps.backend === 'codex' ? 'Codex' : 'Claude Code'}。`)
       await deps.reply(lines.join('\n'))
@@ -1009,7 +1019,7 @@ register(
   {
     name: 'user',
     usage: '/user ban|unban|friend|unfriend|list [<@成员|id>] [备注]',
-    summary: '拉黑与熟人：被拉黑的人叫不动我，熟人在开放群里每天额度更多',
+    summary: '拉黑或设为熟人（熟人在开放群里额度更宽）',
     async run(arg, deps) {
       if (!deps.senderIsOwner()) {
         await deps.reply('只有主人能管理黑名单。')
