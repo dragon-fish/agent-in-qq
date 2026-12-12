@@ -774,6 +774,9 @@ class Conversation {
   }
 
   setSessionId(id: string | null): void {
+    // A compaction note speaks of the session it compacted; /clear or /resume
+    // leaving it pending would greet the next session with it.
+    if (id !== this.sessionId()) this.compactNote = null
     patchConversationState(this.key, { session_id: id })
   }
 
@@ -4143,8 +4146,10 @@ function autoCompact(conv: Conversation, parkAfter: boolean): void {
   // After compactSession, whose enqueue clears it.
   conv.parkAfterCompact = parkAfter
   const k = (n?: number) => (n === undefined ? '?' : `${Math.round(n / 1000)}k`)
+  const session = conv.sessionId()
   void pending.then(r => {
-    if (r.ok) conv.compactNote = `🗜️ 空闲时已自动压缩上下文：${k(r.pre)} → ${k(r.post)}`
+    // A /clear landing while it ran makes the note about a session that is gone.
+    if (r.ok && conv.sessionId() === session) conv.compactNote = `🗜️ 空闲时已自动压缩上下文：${k(r.pre)} → ${k(r.post)}`
     else log(`[${conv.key}] auto-compact failed: ${r.error ?? 'unknown'}`)
   })
 }
