@@ -10,7 +10,6 @@
  * the session lifecycle.
  */
 
-import { DAILY_LIMIT, FRIEND_DAILY_LIMIT } from './quota.js'
 import { CODEX_FULL_ACCESS, codexModes, type CodexApprovalMode } from './codex.js'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -1025,7 +1024,7 @@ register(
         const lines = ['**黑名单**（消息照常记进历史，但 @、引用、昵称、按钮都不理）']
         if (banned.length) for (const b of banned) lines.push(`- ${b.remark || '（无备注）'} \`${b.openid}\``)
         else lines.push('（空）')
-        lines.push('', `**熟人**（开放群里每天 ${FRIEND_DAILY_LIMIT} 次，普通人 ${DAILY_LIMIT} 次）`)
+        lines.push('', '**熟人**（开放群里额度更宽）')
         if (friends.length) for (const f of friends) lines.push(`- ${f.remark || '（无备注）'} \`${f.openid}\``)
         else lines.push('（空）')
         await deps.reply(lines.join('\n'))
@@ -1050,7 +1049,7 @@ register(
           return
         }
         await deps.reply(
-          `${result === 'added' ? '已设为熟人' : '已更新熟人'}：${remark || id}（\`${id}\`），开放群里每天 ${FRIEND_DAILY_LIMIT} 次。`,
+          `${result === 'added' ? '已设为熟人' : '已更新熟人'}：${remark || id}（\`${id}\`）。`,
         )
         return
       }
@@ -1107,7 +1106,7 @@ const TRUST_MEANING =
   '不可信的群里一律不谈，主人问也不谈。凭据和密钥在哪里都不输出。'
 
 const OPEN_MEANING =
-  '开放的群里任何人都能 @、引用或用昵称叫我（bot 仍只认 op），不是 op 的人每次唤醒后 15 分钟内可追问 3 次、只算 1 次，每天 10 次（熟人 50 次），所有开放群共用；' +
+  '开放的群里任何人都能 @、引用或用昵称叫我（bot 仍只认 op），不是 op 的人有使用额度（熟人更宽），所有开放群共用；' +
   '被 `/user ban` 的人在哪里都叫不动我。'
 
 const NAME_SOURCE = {

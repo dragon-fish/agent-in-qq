@@ -1977,10 +1977,11 @@ async function handleGroupMessage(msg: InboundGroupMessage): Promise<void> {
     if (!verdict.ok) {
       log(`${where}: ${msg.author.openid.slice(0, 8)} over the ${verdict.reason} limit${verdict.notify ? ', told' : ''}`)
       if (verdict.notify) {
+        // No numbers: the allowance changes, and members who know it game it.
         const text =
           verdict.reason === 'cooldown'
-            ? `冷却中，${Math.ceil(verdict.waitMs / 1000)} 秒后再来。`
-            : `今天的 ${limit} 次用完了，明天再来。`
+            ? '慢一点～把问题攒好一次说清楚，稍后再叫我。'
+            : '今天先聊到这里，明天再来。有正经问题的话，把现象和复现步骤一次写全最省事。'
         await groupChat(msg.group)
           .send(`<@${msg.author.openid}> ${text}`)
           .catch(err => log(`${where}: quota notice failed:`, err))
