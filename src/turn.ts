@@ -37,6 +37,17 @@ export function mentionsMe(msg: InboundGroupMessage): boolean {
   )
 }
 
+/**
+ * Whether a quote of this bot's message addresses it. A quote-reply that
+ * opens with @'s, none of them this bot's, is for whoever those @'s name: the
+ * quote is only the subject. (Some QQ clients add the quoted author's @ to a
+ * quote-reply, which `mentionsMe` already counts.)
+ */
+export function quoteAddressesMe(msg: InboundGroupMessage, quotesMe: boolean): boolean {
+  if (!quotesMe) return false
+  return mentionsMe(msg) || !LEADING_MENTIONS.test(msg.content)
+}
+
 /** What may follow a nickname before the words addressed to the bot begin. */
 const NICKNAME_SEPARATOR = /^[\s，,：:、]+/
 
@@ -79,7 +90,7 @@ export function routeGroupMessage(
   // would wake each other whenever a reply happened to open with it; a bot
   // addresses another by @ or quote.
   const byNickname = !msg.author.bot && stripNickname(msg.content, nicknames) !== null
-  const addressed = mentionsMe(msg) || quotesMe || byNickname
+  const addressed = mentionsMe(msg) || quoteAddressesMe(msg, quotesMe) || byNickname
   if (!addressed || opts.banned?.(msg.author.openid)) return 'history'
   if (isOp(msg.author.openid)) return 'trigger'
   // An open group lets anyone in, people only: bots outside the op list

@@ -32,3 +32,18 @@ test('a banned member wakes nothing, wherever', () => {
   assert.equal(route(atMe('x'), true, ['x']), 'history')
   assert.equal(route(atMe('op'), false, ['op']), 'history')
 })
+
+const quoteReply = (content: string, mentions: { openid: string; name: string; isYou: boolean }[] = []) =>
+  ({ ...atMe('op'), atEvent: false, content, mentions }) as unknown as InboundGroupMessage
+const me = { openid: 'ME', name: 'Mac·Claude', isYou: true }
+const other = { openid: 'OTHER', name: 'HS4Mbot', isYou: false }
+const quoted = (msg: InboundGroupMessage) => routeGroupMessage(msg, isOp, [], true, {})
+
+test('a quote of this bot wakes it unless the reply opens by @ing someone else', () => {
+  assert.equal(quoted(quoteReply('看看这个')), 'trigger')
+  assert.equal(quoted(quoteReply('<@ME> 看看这个', [me])), 'trigger')
+  assert.equal(quoted(quoteReply('<@OTHER> <@ME> 看看', [other, me])), 'trigger')
+  assert.equal(quoted(quoteReply('<@OTHER> 看看这个', [other])), 'history')
+  assert.equal(quoted(quoteReply('[@HS4Mbot] 看看这个', [other])), 'history')
+  assert.equal(quoted(quoteReply('看看 <@OTHER>', [other])), 'trigger')
+})

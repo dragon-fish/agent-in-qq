@@ -37,6 +37,7 @@ import {
   mentionsMe,
   type Origin,
   renderMentions,
+  quoteAddressesMe,
   routeGroupMessage,
   type GroupMemoryEntry,
   type Speaker,
@@ -1968,7 +1969,7 @@ async function handleGroupMessage(msg: InboundGroupMessage): Promise<void> {
     banned: id => isBanned(id, access),
   })
   if (route === 'history') {
-    if (mentionsMe(msg) || quotesMe || (!msg.author.bot && stripNickname(msg.content, nicknames) !== null)) {
+    if (mentionsMe(msg) || quoteAddressesMe(msg, quotesMe) || (!msg.author.bot && stripNickname(msg.content, nicknames) !== null)) {
       const who = isBanned(msg.author.openid, access) ? 'banned member' : 'non-op'
       log(`${where}: addressed by ${who} ${msg.author.openid.slice(0, 8)}, recorded only`)
     }

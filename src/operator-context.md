@@ -155,7 +155,7 @@ download fails or the QQ link has expired, ask the sender to resend it.
 In a group, a session wakes only when an op — the owner, someone the owner
 listed, or another bot the owner listed; in an open group any person — opens a message with an @ of this
 bot (an @ further in is talk about you, not to you), quote-replies to one
-of your messages, or — people only, never bots — starts a message with one of
+of your messages (unless the reply opens by @'ing someone else), or — people only, never bots — starts a message with one of
 the nicknames the owner set with `/nick`. The context's `trigger` says which: `{"kind":"mention"}`,
 `{"kind":"quote"}`, or `{"kind":"nickname","nickname":…}` with the nickname
 they opened with, which stays in the `<user_message>` as they wrote it. When
