@@ -68,6 +68,12 @@ export type CommandDeps = {
   recordCommand(name: string, args: string): void
   permissionMode(): string
   setPermissionMode(mode: string, approvalMode?: CodexApprovalMode): void
+  /**
+   * Persist this conversation's model after the session was switched to it;
+   * null goes back to inheriting. Returns the model it now runs on, null for
+   * the backend's default.
+   */
+  setModel(model: string | null): string | null
   approvalMode(): CodexApprovalMode
   setApprovalMode(mode: CodexApprovalMode): void
   /** How much of the work is shown alongside the answer. */
@@ -477,6 +483,7 @@ register(
       if (arg && arg.toLowerCase() !== 'default') {
         try {
           await q.setModel(arg)
+          deps.setModel(arg)
           await deps.reply(`已切换到 \`${arg}\``)
         } catch (err) {
           await deps.reply(`切换失败：${err}`)
@@ -488,7 +495,8 @@ register(
         // /model silently changing the model out from under the operator.
         try {
           await q.setModel(undefined)
-          await deps.reply('已恢复默认模型')
+          const inherited = deps.setModel(null)
+          await deps.reply(inherited ? `已恢复默认，跟随私聊的 \`${inherited}\`` : '已恢复默认模型')
         } catch (err) {
           await deps.reply(`恢复失败：${err}`)
         }
@@ -551,6 +559,7 @@ register(
       const target = models[idx].value
       try {
         await q.setModel(target)
+        deps.setModel(target)
         await deps.reply(`已切换到 \`${target}\``)
       } catch (err) {
         await deps.reply(`切换失败：${err}`)

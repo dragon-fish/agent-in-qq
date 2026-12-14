@@ -138,6 +138,8 @@ type CodexOptions = {
   resume: string | null
   instructions: string
   mode: string
+  /** The conversation's effective model; null takes whatever Codex's config names. */
+  model: string | null
   groupChat: boolean
   approvalMode(): CodexApprovalMode
   tools: Tool[]
@@ -243,6 +245,7 @@ export class CodexSession implements AsyncIterable<Frame> {
   constructor(private readonly options: CodexOptions, private readonly messages: InputQueue) {
     this.tools = new Map(options.tools.map(tool => [tool.name, tool]))
     this.mode = options.mode
+    this.model = options.model ?? undefined
     this.rpc.onRequest = (method, params) => this.serverRequest(method, params)
     this.rpc.onNotification = (method, params) => this.notification(method, params)
     this.rpc.onClose = error => {

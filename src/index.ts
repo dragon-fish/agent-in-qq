@@ -501,6 +501,13 @@ class Conversation {
   workdir: string
   permissionMode: string
   approvalMode: CodexApprovalMode
+  /**
+   * This conversation's own /model choice, persisted. Null inherits: a group
+   * follows the private conversation, and the private conversation follows
+   * the backend's default — a machine-wide setting other clients rewrite.
+   * Use `effectiveModel` for what it actually runs on.
+   */
+  model: string | null
   traceLevel: TraceLevel
   /** Groups only: the owner's name for it from /group name set, which outranks QQ's; or null. */
   name: string | null
@@ -711,6 +718,7 @@ class Conversation {
       ? initialCodexMode(Boolean(group), saved.permission_mode, process.env.QQ_PERMISSION_MODE)
       : group && mode === 'bypassPermissions' ? 'auto' : mode
     this.approvalMode = initialCodexApprovalMode(Boolean(group), saved.approval_mode)
+    this.model = saved.model ?? null
     this.traceLevel = saved.trace_level ?? (group ? 'off' : 'full')
     this.name = saved.name ?? null
     this.qqName = saved.qq_name ?? null
@@ -799,6 +807,12 @@ class Conversation {
   setApprovalMode(mode: CodexApprovalMode): void {
     this.approvalMode = initialCodexApprovalMode(this.key !== PRIVATE_KEY, mode)
     patchConversationState(this.key, { approval_mode: this.approvalMode })
+  }
+
+  setModel(model: string | null): void {
+    this.model = model
+    // undefined drops the key, so inheriting leaves nothing on disk.
+    patchConversationState(this.key, { model: model ?? undefined })
   }
 
   setTraceLevel(level: TraceLevel): void {
@@ -2219,6 +2233,8 @@ type ConversationState = {
   workdir?: string
   permission_mode?: string
   approval_mode?: CodexApprovalMode
+  /** Set with /model; absent means inherit. See `Conversation.model`. */
+  model?: string
   trace_level?: TraceLevel
   /** Groups only: the owner's override, set with /group name set. */
   name?: string | null
@@ -2274,11 +2290,43 @@ function patchState(patch: BridgeState): void {
   }
 }
 
+/**
+ * The model `conv` runs on: its own choice, else the private conversation's,
+ * else null for the backend's default. Read from disk because the private
+ * conversation may not have been opened in this process yet.
+ */
+function effectiveModel(conv: Conversation): string | null {
+  return conv.model ?? loadState().model ?? null
+}
+
+/**
+ * Apply a /model choice whose session the command has already switched, and
+ * return the model the conversation now runs on. The command's own switch to
+ * "default" lands on the backend's default, so a group going back to
+ * inheriting is moved on to the private model here, and a change in private
+ * chat is carried to every live group that inherits it.
+ */
+function setConversationModel(conv: Conversation, model: string | null): string | null {
+  conv.setModel(model)
+  const effective = effectiveModel(conv)
+  const follow = (c: Conversation) =>
+    Promise.resolve(c.query?.setModel(effective ?? undefined)).catch((err: unknown) =>
+      log(`[${c.key}] failed to switch model:`, err))
+  if (conv.key !== PRIVATE_KEY) {
+    if (model === null && effective !== null) void follow(conv)
+    return effective
+  }
+  for (const other of conversations.values()) {
+    if (other !== conv && other.model === null) void follow(other)
+  }
+  return effective
+}
+
 function loadConversationState(key: string): ConversationState {
   const state = loadState()
   if (key !== PRIVATE_KEY) return state.conversations?.[key] ?? {}
-  const { session_id, workdir, permission_mode, approval_mode, trace_level } = state
-  return { session_id, workdir, permission_mode, approval_mode, trace_level }
+  const { session_id, workdir, permission_mode, approval_mode, model, trace_level } = state
+  return { session_id, workdir, permission_mode, approval_mode, model, trace_level }
 }
 
 function patchConversationState(key: string, patch: ConversationState): void {
@@ -2352,6 +2400,7 @@ function commandDeps(conv: Conversation, origin: CommandOrigin): CommandDeps {
     recordCommand: (name, args) => recordCommand(conv, name, args),
     permissionMode: () => conv.permissionMode,
     setPermissionMode: (mode, approvalMode) => conv.setPermissionMode(mode, approvalMode),
+    setModel: model => setConversationModel(conv, model),
     approvalMode: () => conv.approvalMode,
     setApprovalMode: mode => conv.setApprovalMode(mode),
     verbose: () => conv.traceLevel,
@@ -3168,6 +3217,7 @@ function openClaudeSession(conv: Conversation, resume: string | null) {
       // it considers risky. 'default' escalates every write and every command,
       // which on a phone means approving your way through the whole task.
       permissionMode: conv.permissionMode,
+      model: effectiveModel(conv) ?? undefined,
       // Lets /mode switch the private session into bypassPermissions; without
       // it the switch is refused. Groups never get it — see the constructor.
       allowDangerouslySkipPermissions: conv.key === PRIVATE_KEY,
@@ -3212,6 +3262,7 @@ function openCodexSession(conv: Conversation, resume: string | null) {
     resume,
     instructions: OPERATOR_CONTEXT,
     mode: conv.permissionMode,
+    model: effectiveModel(conv),
     groupChat: groupOf(conv) !== null,
     approvalMode: () => conv.approvalMode,
     tools: conv.tools.tools,
