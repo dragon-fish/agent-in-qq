@@ -20,17 +20,15 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { readAccess, STATE_DIR, writeAccess } from './state.js'
 
 const PORTAL_HOST = process.env.QQ_PORTAL_HOST ?? 'q.qq.com'
 const CREATE_PATH = '/lite/create_bind_task'
 const POLL_PATH = '/lite/poll_bind_result'
 const SOURCE = process.env.QQ_ONBOARD_SOURCE ?? 'claude-code'
 
-const STATE_DIR = process.env.QQ_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'qq')
 const ENV_FILE = join(STATE_DIR, '.env')
-const ACCESS_FILE = join(STATE_DIR, 'access.json')
 
 const POLL_INTERVAL_MS = 2000
 const MAX_REFRESHES = 3
@@ -146,18 +144,11 @@ function persist(appId: string, secret: string, openid: string): void {
   kept.push(`QQ_APP_ID=${appId}`, `QQ_CLIENT_SECRET=${secret}`)
   writeFileSync(ENV_FILE, `${kept.join('\n')}\n`, { mode: 0o600 })
 
-  // access.json — the scanner is the operator, so allowlist them directly
-  let access: any = { policy: 'allowlist', allowed: [], pending: {} }
-  if (existsSync(ACCESS_FILE)) {
-    try {
-      access = { ...access, ...JSON.parse(readFileSync(ACCESS_FILE, 'utf8')) }
-    } catch {
-      // corrupt file: start from the safe default rather than trusting it
-    }
-  }
+  // The scanner is the operator, so allowlist them directly.
+  const access = readAccess()
   if (openid && !access.allowed.includes(openid)) access.allowed.push(openid)
   access.policy = 'allowlist'
-  writeFileSync(ACCESS_FILE, JSON.stringify(access, null, 2), { mode: 0o600 })
+  writeAccess(access)
 }
 
 export async function qrRegister(timeoutSeconds = 600): Promise<{

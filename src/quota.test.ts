@@ -1,8 +1,5 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import {
   COOLDOWN_MS,
   DAILY_LIMIT,
@@ -12,9 +9,13 @@ import {
   SESSION_FOLLOW_UPS,
   SESSION_MS,
 } from './quota.js'
+import { openStateDb } from './state.js'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
-const tempFile = () => join(mkdtempSync(join(tmpdir(), 'quota-')), 'quota.json')
-const fresh = () => new Quota(tempFile())
+const tempFile = () => join(mkdtempSync(join(tmpdir(), 'quota-')), 'state.db')
+const fresh = () => new Quota(openStateDb(':memory:'))
 // 2026-12-11 10:00 Beijing
 const T = Date.UTC(2026, 11, 11, 2)
 
@@ -49,11 +50,11 @@ test('follow-ups are spaced, and the session ends after fifteen minutes', () => 
 test('the daily limit counts sessions, survives a new instance, and resets at Beijing midnight', () => {
   const file = tempFile()
   let t = T
-  for (let i = 0; i < DAILY_LIMIT; i++) t = session(new Quota(file), 'a', t)
-  assert.partialDeepStrictEqual(new Quota(file).take('a', t), { ok: false, reason: 'daily', notify: true })
-  assert.partialDeepStrictEqual(new Quota(file).take('a', t + COOLDOWN_MS), { reason: 'daily', notify: false })
+  for (let i = 0; i < DAILY_LIMIT; i++) t = session(new Quota(openStateDb(file)), 'a', t)
+  assert.partialDeepStrictEqual(new Quota(openStateDb(file)).take('a', t), { ok: false, reason: 'daily', notify: true })
+  assert.partialDeepStrictEqual(new Quota(openStateDb(file)).take('a', t + COOLDOWN_MS), { reason: 'daily', notify: false })
   // 00:00 Beijing next day is 16:00 UTC today.
-  assert.equal(new Quota(file).take('a', Date.UTC(2026, 11, 11, 16)).ok, true)
+  assert.equal(new Quota(openStateDb(file)).take('a', Date.UTC(2026, 11, 11, 16)).ok, true)
 })
 
 test('a friend gets fifty sessions', () => {

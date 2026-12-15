@@ -8,7 +8,8 @@
  * Kept on disk: counts held in memory would let anyone reset their day by
  * waiting for the bridge to restart, which it does often.
  */
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import type { DatabaseSync } from 'node:sqlite'
+import { type QuotaEntry as Entry, readQuota, writeQuota } from './state.js'
 
 export const COOLDOWN_MS = 60_000
 export const DAILY_LIMIT = 10
@@ -16,20 +17,6 @@ export const FRIEND_DAILY_LIMIT = 50
 export const SESSION_MS = 15 * 60_000
 export const SESSION_FOLLOW_UPS = 3
 export const FOLLOW_UP_GAP_MS = 10_000
-
-type Entry = {
-  /** When the last accepted turn started. */
-  last: number
-  /** The Beijing calendar day `count` belongs to. */
-  day: string
-  count: number
-  /** The session under way: when it began, and how many follow-ups it has had. */
-  session?: { start: number; followUps: number }
-  /** `last` of the cooldown window a refusal was already sent for. */
-  warnedWindow?: number
-  /** The day a daily-limit refusal was already sent on. */
-  warnedDay?: string
-}
 
 export type Verdict =
   /** `left` is sessions left today; `followUp` when this wake rode on the session under way. */
@@ -44,35 +31,17 @@ export function beijingDay(ms: number): string {
 }
 
 export class Quota {
-  constructor(
-    private readonly file: string,
-    private readonly log: (...args: unknown[]) => void = () => {},
-  ) {}
-
-  private load(): Record<string, Entry> {
-    if (!existsSync(this.file)) return {}
-    try {
-      return JSON.parse(readFileSync(this.file, 'utf8'))
-    } catch (err) {
-      // Written by rename, so this is damage from outside; starting over is
-      // all that is left, but not silently.
-      this.log('quota.json unreadable, counts start over:', err)
-      return {}
-    }
-  }
+  constructor(private readonly db: DatabaseSync) {}
 
   private save(all: Record<string, Entry>, today: string, now: number): void {
     // Yesterday's entries count for nothing once their cooldown is over.
     for (const [id, e] of Object.entries(all)) if (e.day !== today && now - e.last >= COOLDOWN_MS) delete all[id]
-    // Whole or not at all: a torn file would hand everyone a fresh day.
-    const tmp = `${this.file}.tmp`
-    writeFileSync(tmp, JSON.stringify(all), { mode: 0o600 })
-    renameSync(tmp, this.file)
+    writeQuota(all, this.db)
   }
 
   /** Spend a wake for `openid` if allowed, against `limit` sessions a day. A refusal is not counted. */
   take(openid: string, now = Date.now(), limit = DAILY_LIMIT): Verdict {
-    const all = this.load()
+    const all = readQuota(this.db)
     const today = beijingDay(now)
     const prev = all[openid]
     const e: Entry = prev && prev.day === today ? prev : { last: prev?.last ?? 0, day: today, count: 0 }

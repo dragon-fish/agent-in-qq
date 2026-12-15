@@ -56,7 +56,7 @@ Codex 的凭据和启动方式见[配置第二个 Codex bot](#配置第二个-co
   群名自动从 QQ 取，`/group name set` 可自定义，`/group info` 看群信息；`/group trust on` 标记只有主人和主人
   自己 bot 的群，只有这样的群里 agent 才谈主人的私事和本机细节。
   `/group open on` 开放一个群：任何人都能叫 bot，非 op 每次唤醒后 15 分钟内可追问 3 次、只算 1 次，每天 10 次（熟人 50 次）（所有开放群共用，计数在
-  `quota.json`），超额由 bridge 直接回一句；`/user ban` 拉黑的人在哪里都叫不动 bot，agent 也能用 `qq_user_ban` 拉黑。
+  `state.db`），超额由 bridge 直接回一句；`/user ban` 拉黑的人在哪里都叫不动 bot，agent 也能用 `qq_user_ban` 拉黑。
   每个群有自己的群记忆（`qq_group_memory`，只有主人或 op 唤醒的轮次能改），新会话、压缩后、改动后注入一次。
   群里所有消息（含其他 bot 的）存进本地 `history.db` 保留 30 天，agent 用 `qq_group_history` 查。群附件保存文件名和
   下载链接；触发消息带附件时，图片直接内联给 agent，所有附件的链接也一并给出，供它按需下载。
@@ -93,6 +93,7 @@ QQ 网关、消息路由、会话队列、卡片和回复共用。每个进程�
 | `src/commands.ts` | 斜杠指令注册表                                  |
 | `src/turn.ts`     | 哪些群消息触发一轮、何时停止回应 bot、消息和会话留言怎么包装给 agent |
 | `src/history.ts`  | 群消息历史（`node:sqlite`）                     |
+| `src/state.ts`    | 持久状态：会话设置、群记忆、名单、配额（`node:sqlite`） |
 | `src/notify.ts`   | 单向通知入口，不经过主进程                      |
 | `src/onboard.ts`  | 扫码配置                                        |
 | `src/panel.ts`    | 把斜杠指令注册进 QQ 指令面板                    |
@@ -148,8 +149,8 @@ bun run pair             # 看白名单和待配对
 bun run pair <code>      # 批准
 ```
 
-白名单一旦非空，陌生人私聊既不回复也不记录，不再发配对码。要再加人，在本机编辑状态目录里
-`access.json` 的 `allowed`。
+白名单一旦非空，陌生人私聊既不回复也不记录，不再发配对码。要再加人，在本机改状态目录里 `state.db` 的
+`access_members` 表（`list = 'owner'`）。
 
 这条路径故意不走 QQ：白名单成员同时拥有批准工具调用的权限，让一条聊天消息就能授权，白名单就形同虚设。
 **agent 不应替用户做这个决定**——这是在授予某人操作这台电脑的权力。
@@ -325,7 +326,7 @@ qq-notify --from "出图" "对比图如下" MEDIA:./board.png   # 单独一行 M
 - **白名单即审批权**。能发消息的人就能批准工具调用，所以只加自己
 - **群里的 op 只能 @ 它（或用昵称叫它）开一轮对话**：不能审批、不能用斜杠指令；只能回答 agent 在 `qq_ask` 里点名给他的提问，回答会标明不是主人的。agent 知道每条消息是谁发的、
   是不是主人，会拒绝可能损害主人的请求——但这一层只靠提示词约束，工具调用本身照常走审批
-- `access.json` 缺失或损坏时按空白名单处理（拒绝所有），不是放行
+- 状态库读不出来时 bridge 报错退出，不会当作空白名单放行，也不会当作新会话从头开始
 - 待审批的工具入参放在围栏代码块里，免得内容自己伪装成 markdown，让你看不清在批什么
 - Claude Code 默认 `auto` 权限模式。`/mode` 可切 `default`（每个危险操作都问）；`bypassPermissions`（所有工具调用
   不经审批）只在私聊提供，群会话无论保存的状态或 `QQ_PERMISSION_MODE` 怎么写都进不去——群里非主人的 op 也能开一轮对话

@@ -25,12 +25,12 @@ import { basename, join, resolve } from 'node:path'
 import { imageSize } from 'image-size'
 import { chunkMarkdown } from './markdown.js'
 import { readStreamSettings } from './stream-policy.js'
+import { type Access, type PassiveEntry, readAccess, readPassive, STATE_DIR, writeAccess, writePassive } from './state.js'
 
 // ---------------------------------------------------------------- paths & env
 
 const CLAUDE_STATE_DIR = join(homedir(), '.claude', 'channels', 'qq')
-export const STATE_DIR = process.env.QQ_STATE_DIR ?? CLAUDE_STATE_DIR
-const ACCESS_FILE = join(STATE_DIR, 'access.json')
+export { STATE_DIR }
 const ENV_FILE = join(STATE_DIR, '.env')
 const LOG_FILE = join(STATE_DIR, 'bridge.log')
 
@@ -92,63 +92,17 @@ const INTENTS = (1 << 25) | (1 << 26)
 
 // -------------------------------------------------------------- access control
 
-type Pending = { openid: string; expires_at: number }
-
-export type Access = {
-  policy: 'allowlist' | 'open'
-  /** The owner: private chat, approvals, and slash commands everywhere. */
-  allowed: string[]
-  pending: Record<string, Pending>
-  /**
-   * Group members whose @ starts a turn, member_openid → remark. The owner is
-   * an op without being listed here, and can never be removed.
-   */
-  ops: Record<string, string>
-  /**
-   * Names that address this bot in any group, as an @ of it does, when a
-   * message from an op opens with one. Bot-wide: shared by every group.
-   */
-  nicknames: string[]
-  /**
-   * Members nothing they do wakes the bot, member_openid → remark. Their
-   * messages are still recorded. Never holds the owner, nor anyone on `ops`.
-   */
-  banned: Record<string, string>
-  /**
-   * Members the owner marked as friends, member_openid → remark: in an open
-   * group they get more turns a day than the public. Never holds the banned.
-   */
-  friends: Record<string, string>
-}
+export type { Access } from './state.js'
 
 export const PAIRING_TTL_MS = 10 * 60 * 1000
 
-/** Read access state. A missing or corrupt file means "deny everyone", never "allow". */
+/** Read access state. A database that cannot be read throws: it never reads as "allow". */
 export function loadAccess(): Access {
-  try {
-    const raw = JSON.parse(readFileSync(ACCESS_FILE, 'utf8')) as Partial<Access>
-    const ops = typeof raw.ops === 'object' && raw.ops ? raw.ops : {}
-    const banned = typeof raw.banned === 'object' && raw.banned ? raw.banned : {}
-    const friends = typeof raw.friends === 'object' && raw.friends ? raw.friends : {}
-    return {
-      policy: raw.policy === 'open' ? 'open' : 'allowlist',
-      allowed: Array.isArray(raw.allowed) ? raw.allowed.filter(x => typeof x === 'string') : [],
-      pending:
-        typeof raw.pending === 'object' && raw.pending ? (raw.pending as Record<string, Pending>) : {},
-      ops: Object.fromEntries(Object.entries(ops).filter(([, v]) => typeof v === 'string')),
-      nicknames: Array.isArray(raw.nicknames) ? raw.nicknames.filter(x => typeof x === 'string' && x) : [],
-      banned: Object.fromEntries(Object.entries(banned).filter(([, v]) => typeof v === 'string')),
-      friends: Object.fromEntries(Object.entries(friends).filter(([, v]) => typeof v === 'string')),
-    }
-  } catch (err) {
-    if (existsSync(ACCESS_FILE)) log('access.json unreadable, denying all:', err)
-    return { policy: 'allowlist', allowed: [], pending: {}, ops: {}, nicknames: [], banned: {}, friends: {} }
-  }
+  return readAccess()
 }
 
 export function saveAccess(a: Access): void {
-  mkdirSync(STATE_DIR, { recursive: true })
-  writeFileSync(ACCESS_FILE, JSON.stringify(a, null, 2), { mode: 0o600 })
+  writeAccess(a)
 }
 
 export function dropExpiredPending(a: Access): void {
@@ -353,8 +307,6 @@ const GROUP_PASSIVE: PassiveRule = { maxUses: 5, ttlMs: 5 * 60 * 1000 }
  */
 const GROUP_PASSIVE_MARGIN_MS = 10_000
 
-type PassiveEntry = { used: number; firstAt: number; rejected?: boolean }
-
 function passiveSpent(e: PassiveEntry, rule: PassiveRule, now = Date.now()): boolean {
   return Boolean(e.rejected) || (rule.maxUses > 0 && e.used >= rule.maxUses) || now - e.firstAt >= rule.ttlMs
 }
@@ -363,28 +315,13 @@ function passiveSpent(e: PassiveEntry, rule: PassiveRule, now = Date.now()): boo
 // a stream only opens as a reply, and a wake note arrives with nothing new to
 // reply to. The use counts travel with it, or the successor would spend uses
 // its predecessor already spent and have QQ refuse them.
-const PASSIVE_FILE = join(STATE_DIR, 'passive.json')
-
-function loadPassive(): { last: Record<string, string>; quota: Record<string, PassiveEntry> } {
-  try {
-    const raw = JSON.parse(readFileSync(PASSIVE_FILE, 'utf8'))
-    return { last: raw.last ?? {}, quota: raw.quota ?? {} }
-  } catch {
-    return { last: {}, quota: {} }
-  }
-}
-
-const savedPassive = loadPassive()
+const savedPassive = readPassive()
 /** Single-chat uses, keyed by msg_id. Group messages are tracked in `groupInbound`. */
 const passiveQuota = new Map<string, PassiveEntry>(Object.entries(savedPassive.quota))
 
 function savePassive(): void {
   try {
-    mkdirSync(STATE_DIR, { recursive: true })
-    writeFileSync(
-      PASSIVE_FILE,
-      JSON.stringify({ last: Object.fromEntries(lastInboundMsgId), quota: Object.fromEntries(passiveQuota) }),
-    )
+    writePassive({ last: Object.fromEntries(lastInboundMsgId), quota: Object.fromEntries(passiveQuota) })
   } catch (err) {
     // Losing this costs one restart's worth of streaming, never a message.
     log('passive quota not saved:', err)

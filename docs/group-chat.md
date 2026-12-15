@@ -61,16 +61,16 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
 
 ## 身份与权限
 
-- **私聊**：只认 `access.json` 的 `allowed`（主人）。白名单非空时，陌生人私聊不回复、不记录；只有白名单为空
+- **私聊**：只认白名单（主人，`state.db` 的 `access_members` 里 `list = 'owner'` 的行）。白名单非空时，陌生人私聊不回复、不记录；只有白名单为空
   （首次安装）时才发配对码。
 - **agent 代跑指令**：工具 `qq_command(command, group?)` 让 agent 替主人跑只改设置的指令（`/op` `/nick` `/user`
   `/group` `/verbose` `/status` `/context` `/usage` `/version`，见 `AGENT_COMMANDS`）。只在链起于主人（深度 0）、且没有未答完的
   非主人消息（op、bot、陌生人、会话留言，`Conversation.othersInput`）时可用；指令回复作为工具结果返回，不发到聊天。拆会话的（`/clear` `/resume` `/cwd` `/stop`）、`/restart`
   和 `/mode` `/model` `/effort` 不开放。`group` 可指定历史库里有记录的另一个群。
-- **群聊 op 列表**：存在 `access.json` 的 `ops`（member_openid → 备注名）。主人永远视为 op，不必也不能写进列表。
+- **群聊 op 列表**：存在 `state.db` 的 `access_members`（`list = 'op'`，member_openid → 备注名）。主人永远视为 op，不必也不能写进列表。
   - `/op add <@成员|id> [备注]`、`/op remove <@成员|id>`、`/op list`：只有主人能用，私聊或群里都行。
   - agent 工具 `qq_op_remove`：agent 可把某人移出 op 列表；不能移除主人。
-- **昵称**：存在 `access.json` 的 `nicknames`，全 bot 共用、不分群。`/nick add <昵称>`、`/nick remove <昵称>`、
+- **昵称**：存在 `state.db` 的 `nicknames` 表，全 bot 共用、不分群。`/nick add <昵称>`、`/nick remove <昵称>`、
   `/nick list`，只有主人能用，私聊或群里都行。昵称不能以 `/` 开头。
 - 权限只靠提示词约束，不做工具级拦截。agent 知道每条消息是谁发的、是不是主人；对可能损害主人财产或名誉的请求
   拒绝，并在群里 @ 主人。
@@ -82,8 +82,8 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
 - **开放群**：`/group open on|off`（只在群里、只有主人能用，默认 off），存在该群会话设置的 `open`，`/group info` 也显示。
   与可信互斥：可信群不能开放，开放群不能标可信。`<turn_context>` 的 `source` 带 `open: true`；发言人不是 op 时另带
   一条 `public` 提示（与 `privacy` 同理，每轮放在问题旁边）。operator context 有一节非 op 守则。
-- **黑名单**：存在 `access.json` 的 `banned`（member_openid → 备注），全 bot 共用。`/user ban <@成员|id> [备注]`、
-  `/user unban`、`/user list`，只有主人能用。`/user friend|unfriend` 管熟人（`access.json` 的 `friends`），拉黑时一并取消熟人。agent 工具 `qq_user_ban` 也能拉黑，并私聊通知主人；不能拉黑主人和 op，
+- **黑名单**：存在 `state.db` 的 `access_members`（`list = 'banned'`，member_openid → 备注），全 bot 共用。`/user ban <@成员|id> [备注]`、
+  `/user unban`、`/user list`，只有主人能用。`/user friend|unfriend` 管熟人（`access_members` 里 `list = 'friend'` 的行），拉黑时一并取消熟人。agent 工具 `qq_user_ban` 也能拉黑，并私聊通知主人；不能拉黑主人和 op，
   解除只有主人能做。拉黑 op 时一并移出 op 列表，`/op add` 一个被拉黑的人则解除拉黑。被拉黑的人消息照常入历史，
   `recent` 和 `qq_group_history` 里带 `banned: true`；@、引用、昵称和 `qq_ask` 按钮都不响应。
 
@@ -95,7 +95,7 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
   才去掉它（`小克m /cwd ~/x` 照常执行 /cwd）。句中出现昵称不算。
 - op 引用回复本 bot 的消息 → 等同 @；但回复开头那串 @ 里没有本 bot（例如开头 @ 了另一个 bot）时不算，交给被 @ 的那位。
 - 开放群里，非 op 的真人 @、引用或用昵称叫本 bot → 先过限额（`src/quota.ts`）：按会话计，一次唤醒加其后 15 分钟内至多 3 次追问算一次；追问间隔至少 10 秒，开新会话离上次唤醒至少 60 秒；每天至多 10 次，`/user friend` 设的熟人 50 次，
-  北京时间零点换日，按 member_openid 计、所有开放群共用，存在状态目录的 `quota.json`。被拒的不计数；bridge 直接
+  北京时间零点换日，按 member_openid 计、所有开放群共用，存在 `state.db` 的 `quota` 表。被拒的不计数；bridge 直接
   @ 对方回一句（冷却中每个窗口一次，当日用完每天一次），不交给 agent。非 op 的 bot 在开放群里也不触发。
 - 其他非 op 的 @ 或昵称、被拉黑的人、所有没叫本 bot 的消息 → 只入历史，不触发。
 - bot 连续触发超过 6 轮（中间没有人类 op 在该群说话，@ 与否都算）→ 第 7 条起不再回应 bot，并在群里 @ 主人一次；
@@ -104,8 +104,8 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
 ## 会话
 
 - 每个 QQ 对话使用独立的 Claude 会话或 Codex thread。私聊一个（键 `c2c`），每个群各一个（键 `group:<group_openid>`）。session id、
-  工作目录、权限模式、verbose、群名按对话分别保存在 `session.json`：私聊的字段平铺在顶层（崩溃回滚会检出只认
-  这个形状的旧提交，不能挪），其余在 `conversations[键]` 下。
+  工作目录、权限模式、模型、effort、verbose、群名按对话分别保存在 `state.db` 的 `conversations` 表（一个对话一行），
+  群记忆在 `group_memory` 表。持久状态见下文「状态库」。
 - 群会话并发上限默认 2（`QQ_GROUP_CONCURRENCY`），私聊不占名额。名额满时新触发的群排队，消息留在它自己的队列里，
   有名额空出就开跑。
 - 群会话空闲 30 分钟（`QQ_GROUP_IDLE_MINUTES`）就关闭（park）：进程退出，session id 留在磁盘，下次被触发或收到
@@ -237,6 +237,17 @@ agent 查询。两台 bridge 拉进同一个群后，就能互相 @ 对话。私
 - `<quoted_message>` 未实现，见「待验证」。
 
 operator context 有一节说明各块含义：只回应 `<user_message>`；不复述 `<turn_context>`；非主人发言时的行为准则。
+
+## 状态库
+
+- 状态目录下的 `state.db`（`node:sqlite`，WAL），代码在 `src/state.ts`。表：`conversations`、`group_memory`、
+  `access_members`（`list` 为 owner / op / banned / friend）、`nicknames`、`pairing`、`quota`、`passive`、`passive_last`、
+  `notify_sent`、`meta`（访问策略、上次停机记录、迁移标记）。`qq-notify` 和 `pair` 是独立进程，会同时打开它。
+- 与 `history.db` 分开：群里的 agent 被允许只读查 `history.db`，名单、配额、会话 id、各群群记忆不能出现在那里。
+- 读不出库就报错退出，不当作空状态继续：空的白名单拒绝所有人，空的会话行会让私聊从头开始。
+- 首次打开时，若 `meta` 里没有迁移标记，就在一个事务里导入旧的 `session.json`、`access.json`、`passive.json`、
+  `quota.json`、`notify-rate.json`；有文件读不出来则整个回滚、报错退出。旧文件原样保留，之后不再读写：崩溃回滚
+  可能检出只认这些文件的旧提交。确认新版本正常后由人手动删除。
 
 ## 群历史
 

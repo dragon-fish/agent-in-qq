@@ -26,7 +26,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import {
@@ -36,8 +36,8 @@ import {
   MEDIA_LINE_RE,
   sendFile,
   sendToQQ,
-  STATE_DIR,
 } from './qq.js'
+import { readNotifySent, writeNotifySent } from './state.js'
 
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = []
@@ -127,24 +127,12 @@ if (!access.allowed.length) {
 const HOURLY_MAX = 30
 const DAILY_MAX = 200
 const DEDUP_MS = 5 * 60 * 1000
-const RATE_FILE = join(STATE_DIR, 'notify-rate.json')
-
-type Sent = { at: number; hash: string }
 
 const digest = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16)
 
-function loadSent(): Sent[] {
-  try {
-    const parsed = JSON.parse(readFileSync(RATE_FILE, 'utf8'))
-    return Array.isArray(parsed) ? (parsed as Sent[]) : []
-  } catch {
-    return []
-  }
-}
-
 const now = Date.now()
 const hash = digest(text)
-const recent = loadSent().filter(s => now - s.at < 24 * 60 * 60 * 1000)
+const recent = readNotifySent().filter(s => now - s.at < 24 * 60 * 60 * 1000)
 
 const lastHour = recent.filter(s => now - s.at < 60 * 60 * 1000).length
 const duplicate = recent.find(s => s.hash === hash && now - s.at < DEDUP_MS)
@@ -196,9 +184,9 @@ if (failed === access.allowed.length) process.exit(1)
 // failures.
 recent.push({ at: now, hash })
 try {
-  writeFileSync(RATE_FILE, JSON.stringify(recent), { mode: 0o600 })
+  writeNotifySent(recent)
 } catch {
-  // A missing rate file must not stop a message the operator is waiting for.
+  // The message already went out; a rate log that cannot be written must not turn that into a failure.
 }
 
 // Tell the bridge's agent what went out on its channel. Without this the

@@ -104,22 +104,17 @@ import {
   type InboundMessage,
 } from './qq.js'
 import { DAILY_LIMIT, FRIEND_DAILY_LIMIT, Quota } from './quota.js'
-
-/**
- * How much of the work rides along with the answer.
- *
- * `full` is the whole trace — thinking summaries, each tool with its
- * arguments, and what the shell printed back. `balanced` keeps only its
- * shape: that thinking is happening, and which tools went by. `off` is the
- * answer alone.
- *
- * None of these levels is what tells the operator the agent is alive — QQ
- * blinks a caret on a message whose stream is still open, and marks the bot
- * offline when the connection drops. Both are free and neither can lie about
- * the process being gone. These levels are only about how much detail is
- * worth the screen.
- */
-type TraceLevel = 'full' | 'balanced' | 'off'
+import {
+  type ConversationState,
+  conversationKeys,
+  patchConversation,
+  PRIVATE_KEY,
+  readConversation,
+  readMeta,
+  stateDb,
+  type TraceLevel,
+  writeMeta,
+} from './state.js'
 
 const APPROVAL_TIMEOUT_MS = 30 * 60 * 1000
 const QUESTION_TIMEOUT_MS = 15 * 60 * 1000
@@ -349,13 +344,6 @@ type CommandRecord = { name: string; args: string; at: number; note?: string }
 // questions (always posted to the operator's private chat, tagged with the
 // conversation that raised them), the wake note (delivered to the private
 // conversation), crash bookkeeping, and shutdown.
-
-/**
- * The operator's private chat. One key, not one per openid: the bridge is
- * single-operator, and every allowlisted sender shares this session and gets
- * its replies — keying it by sender would split that session in two.
- */
-const PRIVATE_KEY = 'c2c'
 
 /**
  * Where a conversation's output goes. Every send resolves its target and the
@@ -1684,7 +1672,7 @@ const chainsReported = new Set<string>()
 function knownConversationKeys(): string[] {
   const keys = new Set<string>([PRIVATE_KEY])
   for (const key of conversations.keys()) keys.add(key)
-  for (const key of Object.keys(loadState().conversations ?? {})) keys.add(key)
+  for (const key of conversationKeys()) keys.add(key)
   for (const g of history.groups()) keys.add(groupKey(g.group_openid))
   return [...keys]
 }
@@ -2139,7 +2127,7 @@ function guardedBy(conv: Conversation): string | null {
 /** Characters a group's memory may hold in all; it rides in the context whenever it is shown. */
 const GROUP_MEMORY_LIMIT = 4000
 /** Turns left to members of the public in open groups; see quota.ts. */
-const quota = new Quota(join(STATE_DIR, 'quota.json'), log)
+const quota = new Quota(stateDb())
 
 /** Say, once, why this bot stopped answering bots here, and to whom. */
 async function announceBotPause(group: string): Promise<void> {
@@ -2226,87 +2214,13 @@ async function handleButton(click: ButtonClick): Promise<number> {
 // restart — a crash, a deploy, an edit to this file — silently starts a new
 // conversation, and the operator is left talking to someone with amnesia.
 
-const STATE_FILE = join(STATE_DIR, 'session.json')
-
-/**
- * What survives a restart, per conversation.
- *
- * The session id matters most — without it every restart starts a fresh
- * conversation — but workdir and permission mode are just as load-bearing:
- * a bridge that forgets them silently runs the next task in the wrong
- * directory, or under stricter rules than the operator last chose.
- */
-type ConversationState = {
-  session_id?: string | null
-  workdir?: string
-  permission_mode?: string
-  approval_mode?: CodexApprovalMode
-  /** Set with /model; absent means inherit. See `Conversation.model`. */
-  model?: string
-  /** Set with /effort; absent means inherit. See `Conversation.effort`. */
-  effort?: string
-  trace_level?: TraceLevel
-  /** Groups only: the owner's override, set with /group name set. */
-  name?: string | null
-  /** Groups only: the name QQ reported, and when it was last asked for, failed or not. */
-  qq_name?: string | null
-  qq_name_checked_at?: number
-  /** Groups only: set with /group trust; see `Conversation.trusted`. */
-  trusted?: boolean
-  /** Groups only: set with /group open; see `Conversation.open`. */
-  open?: boolean
-  /** Groups only: kept by the agent with qq_group_memory. */
-  memory?: GroupMemoryEntry[]
-}
-
-/**
- * The whole file. The private conversation's fields sit at the top level and
- * every other conversation's live under `conversations`, by key.
- *
- * Do not move the private one into the map. The crash rollback in service/ can
- * check out a commit that only knows the top-level shape, and that commit would
- * find no session id and start the operator over with no context — the one
- * failure this file exists to prevent.
- */
-type BridgeState = ConversationState & {
-  conversations?: Record<string, ConversationState>
-  /**
-   * When the previous process last shut down cleanly, and on what signal.
-   *
-   * Written by the signal handler, so their *absence* is the interesting case:
-   * a process that died without running it was killed outright or crashed.
-   * Read and cleared at startup, or a later restart would report this one.
-   */
-  stopped_at?: number | null
-  stopped_by?: string | null
-  /** What the exception said, when `stopped_by` is `crash`. */
-  stopped_error?: string | null
-}
-
-function loadState(): BridgeState {
-  try {
-    return JSON.parse(readFileSync(STATE_FILE, 'utf8')) as BridgeState
-  } catch {
-    return {}
-  }
-}
-
-function patchState(patch: BridgeState): void {
-  try {
-    mkdirSync(STATE_DIR, { recursive: true })
-    writeFileSync(STATE_FILE, JSON.stringify({ ...loadState(), ...patch }, null, 2))
-  } catch (err) {
-    log('failed to persist state:', err)
-  }
-}
-
 /**
  * The model `conv` runs on: its own choice, else the private conversation's,
  * else null for the backend's default. Read from disk because the private
  * conversation may not have been opened in this process yet.
  */
 function effectiveModel(conv: Conversation): string | null {
-  return conv.model ?? loadState().model ?? null
+  return conv.model ?? readConversation(PRIVATE_KEY).model ?? null
 }
 
 /**
@@ -2337,7 +2251,7 @@ function setConversationModel(conv: Conversation, model: string | null): string 
  * leaves it to the backend's own configuration.
  */
 function effectiveEffort(conv: Conversation): string | null {
-  return conv.effort ?? loadState().effort ?? null
+  return conv.effort ?? readConversation(PRIVATE_KEY).effort ?? null
 }
 
 /**
@@ -2351,7 +2265,7 @@ async function setConversationEffort(conv: Conversation, effort: string | null):
   const apply = (c: Conversation, level: string | null) => BACKEND === 'codex'
     ? c.query?.setEffort(level ?? undefined)
     : c.query?.applyFlagSettings({ effortLevel: level })
-  const inherited = conv.key === PRIVATE_KEY ? null : loadState().effort ?? null
+  const inherited = conv.key === PRIVATE_KEY ? null : readConversation(PRIVATE_KEY).effort ?? null
   const effective = effort ?? inherited
   await apply(conv, effective)
   conv.setEffort(effort)
@@ -2365,16 +2279,11 @@ async function setConversationEffort(conv: Conversation, effort: string | null):
 }
 
 function loadConversationState(key: string): ConversationState {
-  const state = loadState()
-  if (key !== PRIVATE_KEY) return state.conversations?.[key] ?? {}
-  const { session_id, workdir, permission_mode, approval_mode, model, effort, trace_level } = state
-  return { session_id, workdir, permission_mode, approval_mode, model, effort, trace_level }
+  return readConversation(key)
 }
 
 function patchConversationState(key: string, patch: ConversationState): void {
-  if (key === PRIVATE_KEY) return patchState(patch)
-  const all = loadState().conversations ?? {}
-  patchState({ conversations: { ...all, [key]: { ...all[key], ...patch } } })
+  patchConversation(key, patch)
 }
 
 // ------------------------------------------------------------------- commands
@@ -4273,8 +4182,29 @@ setInterval(
   Math.min(15_000, GROUP_IDLE_MS / 2),
 ).unref()
 
+/**
+ * When the process last shut down cleanly, on what signal, and what a crash
+ * said. Written by the exit paths, so their *absence* is the interesting case:
+ * a process that died without running one was killed outright or crashed.
+ * Read and cleared at startup, or a later restart would report this one.
+ */
+function recordStop(at: number | null, by: string | null, error: string | null): void {
+  try {
+    writeMeta('stopped_at', at === null ? null : String(at))
+    writeMeta('stopped_by', by)
+    writeMeta('stopped_error', error)
+  } catch (err) {
+    log('failed to record the stop:', err)
+  }
+}
+
 async function main(): Promise<void> {
-  const state = loadState()
+  const stoppedAtRaw = readMeta('stopped_at')
+  const state = {
+    stopped_at: stoppedAtRaw === null ? null : Number(stoppedAtRaw),
+    stopped_by: readMeta('stopped_by'),
+    stopped_error: readMeta('stopped_error'),
+  }
 
   // A conversation with a session on disk is picking up where it left off
   // rather than starting, which its agent has no other way to find out. Built
@@ -4300,7 +4230,7 @@ async function main(): Promise<void> {
   // Cleared whether or not it was reported, so the next restart cannot inherit
   // this one's cause and describe a shutdown that already happened.
   if (state.stopped_at || state.stopped_by) {
-    patchState({ stopped_at: null, stopped_by: null, stopped_error: null })
+    recordStop(null, null, null)
   }
 
   // Sealing before a standalone message, installed once: the stream sealed is
@@ -4393,7 +4323,7 @@ async function shutdown(signal: string): Promise<void> {
   // Recorded first. Everything below can be cut short by the grace timer or by
   // launchd losing patience, and the successor reads the *absence* of this as
   // "died without warning" — so it has to be on disk before anything can fail.
-  patchState({ stopped_at: Date.now(), stopped_by: signal, stopped_error: null })
+  recordStop(Date.now(), signal, null)
   // A deliberate stop is not a crash, however soon after start it comes.
   resetCrashCount()
   setTimeout(() => process.exit(0), SHUTDOWN_GRACE_MS).unref()
@@ -4434,11 +4364,7 @@ process.on('SIGTERM', () => void shutdown('SIGTERM'))
 process.on('uncaughtException', err => {
   log('uncaught exception:', err)
   try {
-    patchState({
-      stopped_at: Date.now(),
-      stopped_by: 'crash',
-      stopped_error: String((err as Error)?.message ?? err).slice(0, 200),
-    })
+    recordStop(Date.now(), 'crash', String((err as Error)?.message ?? err).slice(0, 200))
   } catch {
     // Nothing left to do about it; the crash itself still has to happen.
   }
