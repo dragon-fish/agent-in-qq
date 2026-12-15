@@ -2283,7 +2283,14 @@ function loadConversationState(key: string): ConversationState {
 }
 
 function patchConversationState(key: string, patch: ConversationState): void {
-  patchConversation(key, patch)
+  // Logged, not thrown: the setters run inside message handlers and the
+  // session loop, and a write that failed (disk full, a lock held too long)
+  // must not take the conversation down with it.
+  try {
+    patchConversation(key, patch)
+  } catch (err) {
+    log(`[${key}] failed to persist state:`, err)
+  }
 }
 
 // ------------------------------------------------------------------- commands

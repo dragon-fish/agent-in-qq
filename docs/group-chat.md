@@ -242,12 +242,13 @@ operator context 有一节说明各块含义：只回应 `<user_message>`；不�
 
 - 状态目录下的 `state.db`（`node:sqlite`，WAL），代码在 `src/state.ts`。表：`conversations`、`group_memory`、
   `access_members`（`list` 为 owner / op / banned / friend）、`nicknames`、`pairing`、`quota`、`passive`、`passive_last`、
-  `notify_sent`、`meta`（访问策略、上次停机记录、迁移标记）。`qq-notify` 和 `pair` 是独立进程，会同时打开它。
+  `notify_sent`、`meta`（访问策略、上次停机记录、上次导入的时间）。`qq-notify` 和 `pair` 是独立进程，会同时打开它。
 - 与 `history.db` 分开：群里的 agent 被允许只读查 `history.db`，名单、配额、会话 id、各群群记忆不能出现在那里。
 - 读不出库就报错退出，不当作空状态继续：空的白名单拒绝所有人，空的会话行会让私聊从头开始。
-- 首次打开时，若 `meta` 里没有迁移标记，就在一个事务里导入旧的 `session.json`、`access.json`、`passive.json`、
-  `quota.json`、`notify-rate.json`；有文件读不出来则整个回滚、报错退出。旧文件原样保留，之后不再读写：崩溃回滚
-  可能检出只认这些文件的旧提交。确认新版本正常后由人手动删除。
+- 打开时若旧的 `session.json`、`access.json`、`passive.json`、`quota.json`、`notify-rate.json` 比上次导入新（首次总是），
+  就在一个事务里以它们为准整体导入：之后还写它们的只有旧代码（崩溃回滚、尚未重启的旧 bridge），写下的就是最新状态。
+  `session.json`、`access.json` 读不出来则回滚、报错退出，其余按空处理。新代码从不写这些文件；确认新版本正常后由人手动删除。
+- 备份用 SQLite 在线备份（`.backup` / `VACUUM INTO`）：运行中的库还有 `-wal` 文件，单拷 `state.db` 会漏掉最近的写入。
 
 ## 群历史
 

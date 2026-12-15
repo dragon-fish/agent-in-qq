@@ -10,14 +10,15 @@
  * `qq-notify` and the pairing command are processes of their own that open
  * the same file, so it runs in WAL mode with a busy timeout.
  *
- * The first open imports the JSON files this state used to live in, in one
- * transaction. They are left in place and never written again: the crash
- * rollback can check out a commit that only reads them, and with
+ * The JSON files this state used to live in are imported on open, in one
+ * transaction, whenever they are newer than the last import — see
+ * `importJson`. They are left in place and never written by this code: the
+ * crash rollback can check out a commit that only reads them, and with
  * access.json gone that commit would answer nobody, the owner included.
  * Deleting them is the operator's call once the new version has proven itself.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -115,9 +116,9 @@ const SCHEMA = `
     id           TEXT    NOT NULL,
     text         TEXT    NOT NULL,
     by           TEXT    NOT NULL,
-    at           INTEGER NOT NULL,
-    PRIMARY KEY (conversation, id)
+    at           INTEGER NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS group_memory_conversation ON group_memory (conversation);
   CREATE TABLE IF NOT EXISTS access_members (
     openid TEXT NOT NULL,
     list   TEXT NOT NULL CHECK (list IN ('owner', 'op', 'banned', 'friend')),
@@ -158,11 +159,14 @@ const SCHEMA = `
   );
 `
 
-const MIGRATED_KEY = 'migrated_from_json'
+/** The newest modification time among the JSON files when they were last imported. */
+const IMPORTED_KEY = 'json_imported_mtime'
+
+const JSON_FILES = ['session.json', 'access.json', 'passive.json', 'quota.json', 'notify-rate.json']
 
 /**
  * Open (creating if needed) a state database. With `legacyDir`, the JSON files
- * there are imported on the first open. Throws rather than hand back an empty
+ * there are imported when they are newer than the last import. Throws rather than hand back an empty
  * state: an empty access list answers nobody and an empty session row starts
  * the operator over, which is what this file exists to prevent.
  */
@@ -174,7 +178,7 @@ export function openStateDb(path: string, legacyDir: string | null = null): Data
   db.exec('PRAGMA busy_timeout = 5000')
   db.exec('PRAGMA journal_mode = WAL')
   db.exec(SCHEMA)
-  if (legacyDir) migrateFromJson(db, legacyDir)
+  if (legacyDir) importJson(db, legacyDir)
   return db
 }
 
@@ -256,7 +260,9 @@ function writeConversation(db: DatabaseSync, key: string, patch: ConversationSta
   if ('memory' in patch) {
     db.prepare('DELETE FROM group_memory WHERE conversation = ?').run(key)
     const insert = db.prepare('INSERT INTO group_memory (conversation, id, text, by, at) VALUES (?, ?, ?, ?, ?)')
-    for (const entry of patch.memory ?? []) insert.run(key, entry.id, entry.text, entry.by, entry.at)
+    // Ids are short random strings that were never checked for collisions, so
+    // they are not a key: a duplicate must not refuse the write.
+    for (const e of patch.memory ?? []) insert.run(key, String(e.id ?? ''), String(e.text ?? ''), String(e.by ?? ''), Number(e.at ?? 0))
   }
 }
 
@@ -473,13 +479,19 @@ function replaceNotifySent(db: DatabaseSync, sent: NotifySent[]): void {
 
 // ------------------------------------------------------------- migration
 
-/** A JSON file's contents, or undefined when it does not exist. One that exists but will not parse throws. */
-function readJson(path: string): any {
+/**
+ * A JSON file's contents, or undefined when it does not exist. One that will
+ * not parse throws when `required`; otherwise it reads as absent, which is
+ * what the code that wrote it used to do with it.
+ */
+function readJson(path: string, required: boolean): any {
   if (!existsSync(path)) return undefined
   try {
     return JSON.parse(readFileSync(path, 'utf8'))
   } catch (err) {
-    throw new Error(`cannot migrate ${path}: ${(err as Error).message}`)
+    if (required) throw new Error(`cannot import ${path}: ${(err as Error).message}`)
+    console.error(`[state] ${path} unreadable, imported as empty: ${(err as Error).message}`)
+    return undefined
   }
 }
 
@@ -490,37 +502,57 @@ function conversationFields(raw: Record<string, unknown>): ConversationState {
   return state as ConversationState
 }
 
-function migrateFromJson(db: DatabaseSync, dir: string): void {
-  if (readMeta(MIGRATED_KEY, db)) return
-  transaction(db, () => {
-    // Checked again inside the write lock: another process may have migrated
-    // between the check above and taking it.
-    if (readMeta(MIGRATED_KEY, db)) return
+function newestJsonMtime(dir: string): number {
+  let newest = 0
+  for (const file of JSON_FILES) {
+    const path = join(dir, file)
+    if (existsSync(path)) newest = Math.max(newest, statSync(path).mtimeMs)
+  }
+  return newest
+}
 
-    const session = readJson(join(dir, 'session.json'))
+/**
+ * Import the JSON files whenever they are newer than the last import, which
+ * on the first open is always. After that only code predating this database
+ * writes them — a crash rollback to an old commit, or an old bridge still
+ * running while a newer process opened this file first — and whatever it
+ * wrote is the latest state, so it replaces what is here. Deleting the files
+ * ends this for good.
+ *
+ * session.json and access.json must parse: importing them as empty would
+ * start the operator over and answer nobody. The rest only ever held counts.
+ */
+function importJson(db: DatabaseSync, dir: string): void {
+  const due = () => newestJsonMtime(dir) > Number(readMeta(IMPORTED_KEY, db) ?? -1)
+  if (!due()) return
+  transaction(db, () => {
+    // Checked again inside the write lock: another process may have imported
+    // between the check above and taking it.
+    if (!due()) return
+    const mtime = newestJsonMtime(dir)
+
+    const session = readJson(join(dir, 'session.json'), true)
+    const access = readJson(join(dir, 'access.json'), true)
+    const quota = readJson(join(dir, 'quota.json'), false)
+    const passive = readJson(join(dir, 'passive.json'), false)
+    const sent = readJson(join(dir, 'notify-rate.json'), false)
+
+    db.exec('DELETE FROM conversations; DELETE FROM group_memory;')
+    const { conversations, stopped_at, stopped_by, stopped_error, ...priv } = session ?? {}
     if (session) {
-      const { conversations, stopped_at, stopped_by, stopped_error, ...priv } = session
       writeConversation(db, PRIVATE_KEY, conversationFields(priv))
       for (const [key, state] of Object.entries(conversations ?? {})) {
         writeConversation(db, key, conversationFields(state as Record<string, unknown>))
       }
-      if (stopped_at) writeMeta('stopped_at', String(stopped_at), db)
-      if (stopped_by) writeMeta('stopped_by', String(stopped_by), db)
-      if (stopped_error) writeMeta('stopped_error', String(stopped_error), db)
     }
+    writeMeta('stopped_at', stopped_at ? String(stopped_at) : null, db)
+    writeMeta('stopped_by', stopped_by ? String(stopped_by) : null, db)
+    writeMeta('stopped_error', stopped_error ? String(stopped_error) : null, db)
+    replaceAccess(db, normalizeAccess(access ?? {}))
+    replaceQuota(db, quota && typeof quota === 'object' ? quota : {})
+    replacePassive(db, { last: passive?.last ?? {}, quota: passive?.quota ?? {} })
+    replaceNotifySent(db, Array.isArray(sent) ? sent : [])
 
-    const access = readJson(join(dir, 'access.json'))
-    if (access) replaceAccess(db, normalizeAccess(access))
-
-    const quota = readJson(join(dir, 'quota.json'))
-    if (quota) replaceQuota(db, quota)
-
-    const passive = readJson(join(dir, 'passive.json'))
-    if (passive) replacePassive(db, { last: passive.last ?? {}, quota: passive.quota ?? {} })
-
-    const sent = readJson(join(dir, 'notify-rate.json'))
-    if (Array.isArray(sent)) replaceNotifySent(db, sent)
-
-    writeMeta(MIGRATED_KEY, new Date().toISOString(), db)
+    writeMeta(IMPORTED_KEY, String(mtime), db)
   })
 }

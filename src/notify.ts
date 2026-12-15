@@ -132,7 +132,14 @@ const digest = (s: string) => createHash('sha256').update(s).digest('hex').slice
 
 const now = Date.now()
 const hash = digest(text)
-const recent = readNotifySent().filter(s => now - s.at < 24 * 60 * 60 * 1000)
+let sentLog: { at: number; hash: string }[] = []
+try {
+  sentLog = readNotifySent()
+} catch (err) {
+  // A rate log that cannot be read must not stop a message the operator is waiting for.
+  console.error('读不到限流记录，本次不限流:', err instanceof Error ? err.message : err)
+}
+const recent = sentLog.filter(s => now - s.at < 24 * 60 * 60 * 1000)
 
 const lastHour = recent.filter(s => now - s.at < 60 * 60 * 1000).length
 const duplicate = recent.find(s => s.hash === hash && now - s.at < DEDUP_MS)
