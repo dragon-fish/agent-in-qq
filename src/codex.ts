@@ -140,6 +140,8 @@ type CodexOptions = {
   mode: string
   /** The conversation's effective model; null takes whatever Codex's config names. */
   model: string | null
+  /** The conversation's effective reasoning effort; null takes whatever Codex's config names. */
+  effort: string | null
   groupChat: boolean
   approvalMode(): CodexApprovalMode
   tools: Tool[]
@@ -237,6 +239,7 @@ export class CodexSession implements AsyncIterable<Frame> {
   private threadPersisted = false
   private model: string | undefined
   private defaultModel: string | undefined
+  private effort: string | undefined
   private context: ContextUsage | null = null
   private closed = false
   private error: Error | undefined
@@ -246,6 +249,7 @@ export class CodexSession implements AsyncIterable<Frame> {
     this.tools = new Map(options.tools.map(tool => [tool.name, tool]))
     this.mode = options.mode
     this.model = options.model ?? undefined
+    this.effort = options.effort ?? undefined
     this.rpc.onRequest = (method, params) => this.serverRequest(method, params)
     this.rpc.onNotification = (method, params) => this.notification(method, params)
     this.rpc.onClose = error => {
@@ -325,6 +329,33 @@ export class CodexSession implements AsyncIterable<Frame> {
     return models.map(model => ({ value: model.model, displayName: model.displayName, description: model.description }))
   }
 
+  /**
+   * A turn's effort stays on the thread for the turns after it, so going back
+   * to the default has to name the configured level; leaving it out would keep
+   * the last override.
+   */
+  async setEffort(effort: string | undefined) {
+    const efforts = await this.supportedEfforts()
+    const next = effort ?? await this.configuredEffort()
+    if (next && !efforts.includes(next)) throw new Error(`当前模型不支持 effort ${next}，可选：${efforts.join('、')}`)
+    this.effort = next
+  }
+
+  async supportedEfforts(): Promise<string[]> {
+    return (await this.currentModel())?.supportedReasoningEfforts.map(option => option.reasoningEffort) ?? []
+  }
+
+  private async currentModel() {
+    const result = await this.rpc.request('model/list')
+    const models = result.data as Array<{ model: string; isDefault: boolean; defaultReasoningEffort: string; supportedReasoningEfforts: Array<{ reasoningEffort: string }> }>
+    return models.find(model => model.model === this.model) ?? models.find(model => model.isDefault)
+  }
+
+  private async configuredEffort(): Promise<string | undefined> {
+    const result = await this.rpc.request('config/read', { cwd: this.options.cwd })
+    return result.config.model_reasoning_effort ?? (await this.currentModel())?.defaultReasoningEffort
+  }
+
   async setPermissionMode(mode: string) {
     this.mode = mode
   }
@@ -388,6 +419,7 @@ export class CodexSession implements AsyncIterable<Frame> {
     this.threadPath = started.thread.path
     this.threadPersisted = Boolean(resume)
     this.model ??= started.model
+    this.effort ??= await this.configuredEffort()
     this.emit({ type: 'system', subtype: 'init' })
     this.persistThread()
 
@@ -427,6 +459,7 @@ export class CodexSession implements AsyncIterable<Frame> {
           threadId: this.threadId,
           input: inputFor(message),
           model: this.model,
+          effort: this.effort,
           ...approvalOptions(active.approvalMode),
           sandboxPolicy: sandboxPolicy(this.mode),
         })

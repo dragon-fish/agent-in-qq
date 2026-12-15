@@ -508,6 +508,8 @@ class Conversation {
    * Use `effectiveModel` for what it actually runs on.
    */
   model: string | null
+  /** This conversation's own /effort choice, inherited the way `model` is. See `effectiveEffort`. */
+  effort: string | null
   traceLevel: TraceLevel
   /** Groups only: the owner's name for it from /group name set, which outranks QQ's; or null. */
   name: string | null
@@ -719,6 +721,7 @@ class Conversation {
       : group && mode === 'bypassPermissions' ? 'auto' : mode
     this.approvalMode = initialCodexApprovalMode(Boolean(group), saved.approval_mode)
     this.model = saved.model ?? null
+    this.effort = saved.effort ?? null
     this.traceLevel = saved.trace_level ?? (group ? 'off' : 'full')
     this.name = saved.name ?? null
     this.qqName = saved.qq_name ?? null
@@ -813,6 +816,11 @@ class Conversation {
     this.model = model
     // undefined drops the key, so inheriting leaves nothing on disk.
     patchConversationState(this.key, { model: model ?? undefined })
+  }
+
+  setEffort(effort: string | null): void {
+    this.effort = effort
+    patchConversationState(this.key, { effort: effort ?? undefined })
   }
 
   setTraceLevel(level: TraceLevel): void {
@@ -2235,6 +2243,8 @@ type ConversationState = {
   approval_mode?: CodexApprovalMode
   /** Set with /model; absent means inherit. See `Conversation.model`. */
   model?: string
+  /** Set with /effort; absent means inherit. See `Conversation.effort`. */
+  effort?: string
   trace_level?: TraceLevel
   /** Groups only: the owner's override, set with /group name set. */
   name?: string | null
@@ -2322,11 +2332,43 @@ function setConversationModel(conv: Conversation, model: string | null): string 
   return effective
 }
 
+/**
+ * The reasoning effort `conv` runs at, resolved like `effectiveModel`; null
+ * leaves it to the backend's own configuration.
+ */
+function effectiveEffort(conv: Conversation): string | null {
+  return conv.effort ?? loadState().effort ?? null
+}
+
+/**
+ * Apply and persist an /effort choice, and return the effort the conversation
+ * now runs at. Throws when the session refuses the level, with nothing saved.
+ * A change in private chat is carried to every live group that inherits it.
+ */
+async function setConversationEffort(conv: Conversation, effort: string | null): Promise<string | null> {
+  // Claude Code clears the level with null, which lands on the model's default
+  // effort rather than the settings file's; a new session reads the file again.
+  const apply = (c: Conversation, level: string | null) => BACKEND === 'codex'
+    ? c.query?.setEffort(level ?? undefined)
+    : c.query?.applyFlagSettings({ effortLevel: level })
+  const inherited = conv.key === PRIVATE_KEY ? null : loadState().effort ?? null
+  const effective = effort ?? inherited
+  await apply(conv, effective)
+  conv.setEffort(effort)
+  if (conv.key !== PRIVATE_KEY) return effective
+  for (const other of conversations.values()) {
+    if (other === conv || other.effort !== null) continue
+    Promise.resolve(apply(other, effective)).catch((err: unknown) =>
+      log(`[${other.key}] failed to switch effort:`, err))
+  }
+  return effective
+}
+
 function loadConversationState(key: string): ConversationState {
   const state = loadState()
   if (key !== PRIVATE_KEY) return state.conversations?.[key] ?? {}
-  const { session_id, workdir, permission_mode, approval_mode, model, trace_level } = state
-  return { session_id, workdir, permission_mode, approval_mode, model, trace_level }
+  const { session_id, workdir, permission_mode, approval_mode, model, effort, trace_level } = state
+  return { session_id, workdir, permission_mode, approval_mode, model, effort, trace_level }
 }
 
 function patchConversationState(key: string, patch: ConversationState): void {
@@ -2401,6 +2443,8 @@ function commandDeps(conv: Conversation, origin: CommandOrigin): CommandDeps {
     permissionMode: () => conv.permissionMode,
     setPermissionMode: (mode, approvalMode) => conv.setPermissionMode(mode, approvalMode),
     setModel: model => setConversationModel(conv, model),
+    effort: () => effectiveEffort(conv),
+    setEffort: effort => setConversationEffort(conv, effort),
     approvalMode: () => conv.approvalMode,
     setApprovalMode: mode => conv.setApprovalMode(mode),
     verbose: () => conv.traceLevel,
@@ -3218,6 +3262,7 @@ function openClaudeSession(conv: Conversation, resume: string | null) {
       // which on a phone means approving your way through the whole task.
       permissionMode: conv.permissionMode,
       model: effectiveModel(conv) ?? undefined,
+      effort: effectiveEffort(conv) ?? undefined,
       // Lets /mode switch the private session into bypassPermissions; without
       // it the switch is refused. Groups never get it — see the constructor.
       allowDangerouslySkipPermissions: conv.key === PRIVATE_KEY,
@@ -3263,6 +3308,7 @@ function openCodexSession(conv: Conversation, resume: string | null) {
     instructions: OPERATOR_CONTEXT,
     mode: conv.permissionMode,
     model: effectiveModel(conv),
+    effort: effectiveEffort(conv),
     groupChat: groupOf(conv) !== null,
     approvalMode: () => conv.approvalMode,
     tools: conv.tools.tools,

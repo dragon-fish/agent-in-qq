@@ -26,7 +26,7 @@ Codex 的凭据和启动方式见[配置第二个 Codex bot](#配置第二个-co
   所以长任务不会把答案埋掉，也不额外花消息条数。`/verbose` 可切三档：完整过程 / 只报进度 / 只要答案
 - **审批**：人工审批发到主人私聊，点「允许」或「拒绝」。Claude 默认 `auto`。Codex 默认工作区可写，私聊和群聊均由 Codex 自动审核，可用 `/mode approval` 切换。
 - **提问**：agent 需要你拿主意时，可以通过 `qq_ask` 推一组按钮。
-- **斜杠指令**：`/ping` `/help` `/stop` `/clear` `/compact` `/context` `/usage` `/model` `/mode` `/verbose` `/resume` `/cwd` `/status` `/version` `/op` `/nick` `/user` `/group` `/restart`。
+- **斜杠指令**：`/ping` `/help` `/stop` `/clear` `/compact` `/context` `/usage` `/model` `/effort` `/mode` `/verbose` `/resume` `/cwd` `/status` `/version` `/op` `/nick` `/user` `/group` `/restart`。
   `/ping` 空闲时回复 `pong`；有发送流时结束旧流并回复 `re-streaming`，后续输出走新流，模型任务继续。
   `/ping 任意参数` 在没有发送流时，还会完整重发最近一条已完成的正文（不含思考和工具日志，按对话缓存，重启后清空）。
   `/restart [--delay 秒数] [附言]`（别名 `/reload`）重启进程、加载新代码，默认立即，延迟允许 0–300 的整数秒。只限主人私聊，并且必须以服务方式运行（launchd 或 Windows 计划任务）。

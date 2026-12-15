@@ -74,6 +74,14 @@ export type CommandDeps = {
    * the backend's default.
    */
   setModel(model: string | null): string | null
+  /** The reasoning effort this conversation runs at; null leaves it to the backend's configuration. */
+  effort(): string | null
+  /**
+   * Switch this conversation's session to an effort level and persist it; null
+   * goes back to inheriting. Resolves to the effort it now runs at, and rejects
+   * when the session refuses the level.
+   */
+  setEffort(effort: string | null): Promise<string | null>
   approvalMode(): CodexApprovalMode
   setApprovalMode(mode: CodexApprovalMode): void
   /** How much of the work is shown alongside the answer. */
@@ -182,6 +190,8 @@ const n = (v: number) => v.toLocaleString('en-US')
 
 /** Escape a table cell: a literal pipe would break the row. */
 const cell = (s: string, max = 40) => String(s ?? '').replace(/\|/g, '｜').slice(0, max)
+
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
 async function requireQuery(deps: CommandDeps): Promise<any | null> {
   const q = deps.query()
@@ -468,6 +478,53 @@ register(
       } catch (err) {
         await deps.reply(`查询失败：${err}`)
       }
+    },
+  },
+
+  {
+    name: 'effort',
+    usage: '/effort [档位|default]',
+    summary: '不带参数则列出可选的推理强度',
+    async run(arg, deps) {
+      const q = await requireQuery(deps)
+      if (!q) return
+
+      const set = async (level: string | null) => {
+        try {
+          const now = await deps.setEffort(level)
+          if (level) await deps.reply(`effort 已切换到 \`${level}\``)
+          else await deps.reply(now ? `已恢复默认，跟随私聊的 \`${now}\`` : '已恢复默认 effort')
+        } catch (err) {
+          await deps.reply(`切换失败：${err}`)
+        }
+      }
+      // Codex names the levels each model takes; Claude Code has one fixed set
+      // and runs a level the model lacks at the nearest one it has.
+      let levels: string[] = CLAUDE_EFFORTS
+      if (typeof q.supportedEfforts === 'function') {
+        try {
+          levels = await q.supportedEfforts()
+        } catch (err) {
+          await deps.reply(`读取 effort 档位失败：${err}`)
+          return
+        }
+      }
+      if (arg) {
+        const level = arg.toLowerCase()
+        if (level === 'default') return set(null)
+        if (levels.includes(level)) return set(level)
+        await deps.reply(`没有 \`${level}\` 这一档，可选：${levels.map(l => `\`${l}\``).join(' ')}`)
+        return
+      }
+
+      const current = deps.effort()
+      const idx = await deps.askChoice(levels, () => [
+        '**推理强度（effort）**',
+        `当前：\`${current ?? 'default'}\``,
+        '',
+        '点按钮切换，或 `/effort default` 恢复默认',
+      ].join('\n'))
+      if (idx >= 0) await set(levels[idx])
     },
   },
 
@@ -1179,6 +1236,7 @@ async function groupInfoText(deps: CommandDeps): Promise<string> {
     '',
     `工作目录：\`${deps.workdir()}\``,
     `模型：${model}`,
+    `effort：\`${deps.effort() ?? 'default'}\``,
     `权限模式：\`${deps.permissionMode()}\``,
     `verbose：\`${deps.verbose()}\``,
   )
