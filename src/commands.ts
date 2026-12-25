@@ -503,7 +503,7 @@ register(
       let id: string | null
       if (arg) {
         const want = arg.toLowerCase()
-        const found = agents.find(a => a.id.toLowerCase() === want) ?? agents.find(a => a.name.toLowerCase() === want)
+        const found = want === 'default' ? undefined : agents.find(a => a.id.toLowerCase() === want) ?? agents.find(a => a.name.toLowerCase() === want)
         if (!found && want !== 'default') {
           const bad = broken.find(b => b.id.toLowerCase() === want)
           await deps.reply(bad ? `Agent \`${bad.id}\` 的文件用不了：${bad.error}` : `没有叫 \`${arg}\` 的 Agent，\`/agent\` 看全部。`)

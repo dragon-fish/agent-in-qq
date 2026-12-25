@@ -17,6 +17,7 @@ import { z } from 'zod'
 import { AGENT_COMMANDS, buildHead, commandOf, dispatch, panelEntries, type AgentSwitch, type CommandDeps } from './commands.js'
 import {
   AGENT_QQ_TOOL,
+  buildKit,
   agentHome,
   agentToolVerdict,
   type Exchange,
@@ -603,6 +604,9 @@ class Conversation {
   parkAfterCompact = false
   /** What auto-compaction did while nobody was talking, shown at the top of the next reply here. */
   compactNote: string | null = null
+
+  /** Messages from the owner whose attachments are still downloading: on their way in, not queued yet. */
+  receiving = 0
   /**
    * Messages handed to the session that no turn has finished answering, by
    * uuid, with who sent them. Claude Code lists the messages a turn took on
@@ -937,9 +941,25 @@ function activeConversation(): Conversation {
   return agentConversation(id)
 }
 
-/** Whether `conv` could still write to the chat, or is waiting on the owner. */
+/**
+ * Who is speaking, when it is not whoever the private chat is switched to: a
+ * background task finishing, or the backend acting on another conversation's
+ * message, writes to the same chat. Null when nothing needs saying.
+ */
+function speakerLabel(conv: Conversation): string | null {
+  if (groupOf(conv)) return null
+  const id = agentIdOf(conv.key)
+  if (id === activeAgentId()) return null
+  return `**【${id ? agentName(id) : 'Claude Code'}】**`
+}
+
+/**
+ * Whether `conv` is in the middle of answering the owner. Background tasks do
+ * not count: /stop leaves them running, so one that never ends would block
+ * switching for good, and what they say later is labelled.
+ */
 function working(conv: Conversation): boolean {
-  return conv.inTurn || conv.owed.size > 0 || conv.backgroundTasks() > 0 || conv.queue.size > 0 ||
+  return conv.inTurn || conv.receiving > 0 || conv.owed.size > 0 || conv.queue.size > 0 ||
     [...pendingApprovals.values()].some(p => p.conversation === conv.key) ||
     [...pendingQuestions.values()].some(q => q.conversation === conv.key && !q.buttonsOnly)
 }
@@ -965,7 +985,8 @@ async function switchAgent(id: string | null): Promise<AgentSwitch> {
   writeMeta(ACTIVE_AGENT, id)
   // The backend's own session stays up: the wake note and other
   // conversations' messages reach it whoever is active.
-  if (from) park(leaving, 'the owner switched away')
+  // Closing a session kills its background tasks; one with any left parks when idle instead.
+  if (from && !leaving.backgroundTasks()) park(leaving, 'the owner switched away')
   log(`private chat switched: ${from ?? '(backend)'} → ${id ?? '(backend)'}`)
   return { status: 'switched', hasSession: target.sessionId() !== null, last: await readLastExchange(target) }
 }
@@ -1272,8 +1293,7 @@ function supersedeQuestions(conv: Conversation, openid: string): void {
 function originNote(conv: Conversation): string | null {
   const group = groupOf(conv)
   if (group) return `（来自群 ${groupLabel(group)} 的会话）`
-  if (agentIdOf(conv.key)) return `（来自 ${conversationLabel(conv.key)}）`
-  return activeAgentId() ? '（来自 Claude Code 本体，不是当前人格）' : null
+  return speakerLabel(conv) ?? (agentIdOf(conv.key) ? `（来自${conversationLabel(conv.key)}）` : null)
 }
 
 /**
@@ -1282,7 +1302,7 @@ function originNote(conv: Conversation): string | null {
  */
 function answerHint(conv: Conversation, typed: string): string {
   if (groupOf(conv)) return '群里发起，请点按钮'
-  return (activeAgentId() ?? null) === agentIdOf(conv.key) ? typed : '请点按钮'
+  return speakerLabel(conv) ? '请点按钮' : typed
 }
 
 /** Strip control and bidi characters: tool input is untrusted text. */
@@ -1423,7 +1443,8 @@ function qqToolsFor(conv: Conversation) {
           const id = randomId()
 
           const render = (mode: AskLayout['mode']) => {
-            const lines = [`**${question}**`, '']
+            const label = speakerLabel(conv)
+            const lines = [...(label ? [label] : []), `**${question}**`, '']
             if (details?.trim()) lines.push(details.trim(), '')
             if (mode === 'letters') {
               // Buttons carry only a letter, so the list has to carry the meaning.
@@ -1434,7 +1455,7 @@ function qqToolsFor(conv: Conversation) {
               options.forEach(opt => lines.push(`· ${opt}`))
               lines.push('')
             }
-            lines.push(group ? groupAnswerHint(answerers) : '点按钮选择，或直接打字回答')
+            lines.push(group ? groupAnswerHint(answerers) : answerHint(conv, '点按钮选择，或直接打字回答'))
             return lines.join('\n')
           }
 
@@ -1677,7 +1698,7 @@ function qqToolsFor(conv: Conversation) {
         async ({ text }) => {
           try {
             const said = stripFinalMarker(text).trim()
-            await deliverReply(conv, conv.key === PRIVATE_KEY && activeAgentId() ? `**【Claude Code】**\n${said}` : said)
+            await deliverReply(conv, [speakerLabel(conv), said].filter(Boolean).join('\n'))
           } catch (err) {
             return { content: [{ type: 'text' as const, text: `Not posted: ${err}` }], isError: true }
           }
@@ -1974,7 +1995,8 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
     return
   }
 
-  const { images, listed } = await readAttachments(msg.attachments)
+  conv.receiving++
+  const { images, listed } = await readAttachments(msg.attachments).finally(() => { conv.receiving-- })
   const said = msg.content
   const speaker: Speaker = { openid: msg.openid, name: msg.name, isOwner: isOwner(msg.openid, access), isBot: false }
   const wrapped = wrapTurn({ source: { kind: 'private' }, speaker, at: Date.now(), text: said, attachments: listed })
@@ -2497,7 +2519,7 @@ function commandDeps(conv: Conversation, origin: CommandOrigin): CommandDeps {
       questions: pendingQuestions.size,
     }),
     restartProcess: async (delaySeconds, remark, acknowledge) => {
-      await restarts.request(conv.key === PRIVATE_KEY && isOwner(origin.sender), delaySeconds, remark, acknowledge)
+      await restarts.request(!groupOf(conv) && isOwner(origin.sender), delaySeconds, remark, acknowledge)
     },
     senderIsOwner: () => isOwner(origin.sender),
     where: () => (groupOf(conv) ? 'group' : 'private'),
@@ -3313,6 +3335,8 @@ function stampedUuids(m: any): string[] {
 function openAgentSession(conv: Conversation, id: string, resume: string | null) {
   const agent = loadAgent(AGENTS_DIR, id)
   const home = conv.workdir
+  const kit = buildKit(AGENTS_DIR, agent)
+  const verdictOn = (tool: string, input: Record<string, unknown>) => agentToolVerdict(home, tool, input, kit?.dirs)
   const outside = '只能使用你自己文件夹里的文件'
   return query({
     prompt: conv.queue as AsyncIterable<ClaudeUserMessage>,
@@ -3320,7 +3344,10 @@ function openAgentSession(conv: Conversation, id: string, resume: string | null)
       cwd: home,
       settingSources: [],
       strictMcpConfig: true,
-      skills: [],
+      ...(kit ? { plugins: [{ type: 'local', path: kit.path }] } : {}),
+      skills: kit?.skills ?? [],
+      // Named here as well as on the agent: with Bash present, Claude Code otherwise drops Glob and Grep.
+      tools: agent.tools.filter(t => !t.startsWith('mcp__')),
       permissionMode: 'default',
       model: effectiveModel(conv) ?? undefined,
       effort: effectiveEffort(conv) ?? undefined,
@@ -3338,22 +3365,24 @@ function openAgentSession(conv: Conversation, id: string, resume: string | null)
       includePartialMessages: true,
       thinking: { type: 'adaptive', display: 'summarized' },
       hooks: {
-        // Claude Code allows some reads without consulting canUseTool; this sees every call.
+        // Claude Code lets reads in the home, harmless-looking commands and some
+        // tools through without consulting canUseTool; this sees every call.
         PreToolUse: [{
-          hooks: [async (input: any) =>
-            agentToolVerdict(home, input.tool_name, input.tool_input ?? {}) === 'deny'
-              ? {
-                  hookSpecificOutput: {
-                    hookEventName: 'PreToolUse' as const,
-                    permissionDecision: 'deny' as const,
-                    permissionDecisionReason: outside,
-                  },
-                }
-              : {}],
+          hooks: [async (input: any) => {
+            const verdict = verdictOn(input.tool_name, input.tool_input ?? {})
+            if (verdict === 'allow') return {}
+            return {
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse' as const,
+                permissionDecision: verdict,
+                permissionDecisionReason: verdict === 'deny' ? outside : '需要对方同意',
+              },
+            }
+          }],
         }],
       },
       canUseTool: async (toolName: string, input: Record<string, unknown>) => {
-        const verdict = agentToolVerdict(home, toolName, input)
+        const verdict = verdictOn(toolName, input)
         if (verdict === 'deny') return { behavior: 'deny' as const, message: outside }
         return verdict === 'allow' || await askApproval(conv, toolName, input)
           ? { behavior: 'allow' as const, updatedInput: input }
@@ -3743,6 +3772,8 @@ async function runSession(conv: Conversation): Promise<void> {
   async function openStreamer(): Promise<LineStreamer> {
     const resuming = carriedFence !== null
     const s = newStreamer()
+    const label = speakerLabel(conv)
+    if (label && !resuming) await s.push(`${label}\n`)
     const note = conv.compactNote
     if (note && !resuming) {
       conv.compactNote = null
@@ -4198,6 +4229,11 @@ async function serve(conv: Conversation): Promise<void> {
     conv.query = null
     if (conv.parking) {
       conv.parking = false
+      // An agent whose file broke is closed mid-turn; left set, these would read as busy until it runs again.
+      conv.inTurn = false
+      conv.backgroundTasks = () => 0
+      const queued = conv.queue.bufferedUuids()
+      for (const id of conv.owed.keys()) if (!queued.has(id)) conv.owed.delete(id)
       conv.restartReason = null
       log(`[${conv.key}] parked; the next message resumes it`)
       return

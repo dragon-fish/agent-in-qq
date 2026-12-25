@@ -10,10 +10,16 @@
  * The directory `<state dir>/agents/<id>/` is that agent's home: its working
  * directory, the only place its file tools and MEDIA lines reach, and where
  * its memory is kept.
+ *
+ * It sees only the skills its file names, found by directory name in
+ * `<state dir>/agents/skills/` and then `~/.claude/skills/`. They are read-only
+ * to it: a skill can carry shell commands, so an agent that could write one
+ * could run anything.
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { parse } from 'yaml'
 
 export type PrivateAgent = {
@@ -22,6 +28,7 @@ export type PrivateAgent = {
   name: string
   description: string
   tools: string[]
+  skills: string[]
   model: string | null
   prompt: string
 }
@@ -29,11 +36,15 @@ export type PrivateAgent = {
 /** The one bridge tool an agent gets; the rest manage groups and the bridge itself. */
 export const AGENT_QQ_TOOL = 'qq_ask'
 
-export const DEFAULT_TOOLS = ['WebSearch', 'WebFetch', 'Read', 'Write', 'Edit', 'Glob', `mcp__qq__${AGENT_QQ_TOOL}`]
+export const DEFAULT_TOOLS = ['WebSearch', 'WebFetch', 'Read', 'Write', 'Edit', 'Glob', 'Grep', `mcp__qq__${AGENT_QQ_TOOL}`]
+
+/** `/agent default` is the backend itself, and `skills/` holds skills rather than an agent's home. */
+const RESERVED = new Set(['default', 'skills'])
 
 const ID_RE = /^[\p{L}\p{N}_-]+$/u
 
 export function parseAgent(id: string, source: string): PrivateAgent {
+  if (RESERVED.has(id.toLowerCase())) throw new Error(`${id} 是保留名，换一个文件名`)
   if (!ID_RE.test(id)) throw new Error(`文件名 ${id} 只能用文字、数字、- 和 _`)
   const m = /^---\r?\n(?:([\s\S]*?)\r?\n)?---(?:\r?\n|$)([\s\S]*)$/.exec(source.replace(/^\uFEFF/, ''))
   if (!m) throw new Error('缺少开头的 frontmatter')
@@ -41,13 +52,21 @@ export function parseAgent(id: string, source: string): PrivateAgent {
   const prompt = m[2].trim()
   if (!prompt) throw new Error('正文是空的，没有人设')
   const text = (v: unknown) => (v === undefined || v === null ? '' : String(v).trim())
-  const tools = Array.isArray(meta.tools) ? meta.tools.map(text) : text(meta.tools).split(',').map(t => t.trim())
+  const list = (v: unknown) => (Array.isArray(v) ? v.map(text) : text(v).split(',').map(t => t.trim())).filter(Boolean)
+  const skills = list(meta.skills)
+  for (const skill of skills) if (!ID_RE.test(skill)) throw new Error(`skill 名 ${skill} 只能用文字、数字、- 和 _`)
+  const tools = [
+    ...('tools' in meta ? list(meta.tools) : DEFAULT_TOOLS),
+    ...list(meta['extra-tools']),
+    ...(skills.length ? ['Skill'] : []),
+  ]
   const model = text(meta.model)
   return {
     id,
     name: text(meta.name) || id,
     description: text(meta.description).split('\n')[0],
-    tools: 'tools' in meta ? tools.filter(Boolean) : DEFAULT_TOOLS,
+    tools: [...new Set(tools)],
+    skills,
     model: model && model !== 'inherit' ? model : null,
     prompt,
   }
@@ -56,7 +75,39 @@ export function parseAgent(id: string, source: string): PrivateAgent {
 export function loadAgent(dir: string, id: string): PrivateAgent {
   const path = join(dir, `${id}.md`)
   if (!existsSync(path)) throw new Error(`找不到 ${path}`)
-  return parseAgent(id, readFileSync(path, 'utf8'))
+  const agent = parseAgent(id, readFileSync(path, 'utf8'))
+  for (const skill of agent.skills) skillDir(dir, skill)
+  return agent
+}
+
+/** Where a skill named in an agent file really is, symlinks followed. */
+function skillDir(dir: string, name: string): string {
+  const found = [join(dir, 'skills', name), join(homedir(), '.claude', 'skills', name)]
+    .find(d => existsSync(join(d, 'SKILL.md')))
+  if (!found) throw new Error(`找不到 skill ${name}`)
+  return realpathSync(found)
+}
+
+const KIT = 'kit'
+
+/**
+ * A plugin holding links to just `agent`'s skills, rebuilt each time: loading
+ * them any other way brings in every skill on the machine. It sits outside the
+ * agent's home, since a plugin the agent could write to could add hooks.
+ */
+export function buildKit(dir: string, agent: PrivateAgent): { path: string; skills: string[]; dirs: string[] } | null {
+  if (!agent.skills.length) return null
+  const path = join(dir, '.kits', agent.id)
+  rmSync(path, { recursive: true, force: true })
+  mkdirSync(join(path, '.claude-plugin'), { recursive: true })
+  mkdirSync(join(path, 'skills'))
+  writeFileSync(join(path, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: KIT, version: '0.0.1' }))
+  const dirs = agent.skills.map(name => {
+    const target = skillDir(dir, name)
+    symlinkSync(target, join(path, 'skills', name), 'junction')
+    return target
+  })
+  return { path, skills: agent.skills.map(name => `${KIT}:${name}`), dirs }
 }
 
 /** Every agent in `dir`, and why any file there could not be used. */
@@ -98,16 +149,29 @@ export function insideHome(home: string, path: string): boolean {
 
 const FILE_TOOLS: Record<string, string> = { Read: 'file_path', Write: 'file_path', Edit: 'file_path', Glob: 'path', Grep: 'path' }
 
-/** What an agent's tool call gets without anyone being asked; 'ask' goes to the owner as a card. */
-export function agentToolVerdict(home: string, tool: string, input: Record<string, unknown>): 'allow' | 'deny' | 'ask' {
-  if (tool === 'WebSearch' || tool === 'WebFetch' || tool === `mcp__qq__${AGENT_QQ_TOOL}`) return 'allow'
+const READ_ONLY = new Set(['Read', 'Glob', 'Grep'])
+
+/**
+ * What an agent's tool call gets without anyone being asked; 'ask' goes to the
+ * owner as a card. `readable` are directories outside the home it may read: its skills.
+ */
+export function agentToolVerdict(
+  home: string,
+  tool: string,
+  input: Record<string, unknown>,
+  readable: string[] = [],
+): 'allow' | 'deny' | 'ask' {
+  if (tool === 'Skill' || tool === 'WebSearch' || tool === 'WebFetch' || tool === `mcp__qq__${AGENT_QQ_TOOL}`) return 'allow'
   const field = FILE_TOOLS[tool]
   if (!field) return 'ask'
-  const path = input[field]
+  const path = typeof input[field] === 'string' ? (input[field] as string) : '.'
+  // Claude Code expands a leading ~ after this check, so it is not the file name it looks like here.
+  if (path.trim().startsWith('~')) return 'deny'
   // A glob can climb out of the directory it starts in.
   const pattern = tool === 'Glob' && typeof input.pattern === 'string' ? input.pattern : ''
   if (/^[/~]/.test(pattern) || pattern.split(/[\\/{},]/).includes('..')) return 'deny'
-  return insideHome(home, typeof path === 'string' ? path : '.') ? 'allow' : 'deny'
+  if (insideHome(home, path)) return 'allow'
+  return READ_ONLY.has(tool) && isAbsolute(path) && readable.some(dir => insideHome(dir, path)) ? 'allow' : 'deny'
 }
 
 /** The last thing the owner said in a transcript, and the reply to it. */
@@ -124,8 +188,9 @@ const messageText = (m: TranscriptMessage): string => {
 
 /**
  * The last exchange in a transcript. Only text the bridge wrapped as the
- * owner's counts: a transcript's user entries are also tool results, compaction
- * summaries and other agents' messages.
+ * owner's counts, and only a reply to it: other user text — another agent's
+ * message, a finished background task — starts turns whose replies the owner
+ * may never have been shown.
  */
 export function lastExchange(messages: TranscriptMessage[]): Exchange | null {
   let reply: string | null = null
@@ -140,7 +205,10 @@ export function lastExchange(messages: TranscriptMessage[]): Exchange | null {
     // The last tag pair: a harness reminder ahead of it may quote earlier text.
     const from = text.lastIndexOf('<user_message>')
     const to = text.lastIndexOf('</user_message>')
-    if (from < 0 || to < from) continue
+    if (from < 0 || to < from) {
+      if (text) reply = null
+      continue
+    }
     const at = m.timestamp ? Date.parse(m.timestamp) : NaN
     return { user: text.slice(from + '<user_message>'.length, to).trim(), reply, at: Number.isNaN(at) ? null : at }
   }
