@@ -11,10 +11,20 @@
  */
 
 import { FINAL, FinalMarkerSplitter, stripFinalMarker } from './final-marker.js'
-import { createSdkMcpServer, listSessions, query, tool, type SDKUserMessage as ClaudeUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import { createSdkMcpServer, getSessionMessages, listSessions, query, tool, type SDKUserMessage as ClaudeUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { checkCodex, CodexSession, initialCodexApprovalMode, initialCodexMode, listCodexSessions, type CodexApprovalMode } from './codex.js'
 import { z } from 'zod'
-import { AGENT_COMMANDS, buildHead, commandOf, dispatch, panelEntries, type CommandDeps } from './commands.js'
+import { AGENT_COMMANDS, buildHead, commandOf, dispatch, panelEntries, type AgentSwitch, type CommandDeps } from './commands.js'
+import {
+  AGENT_QQ_TOOL,
+  agentHome,
+  agentToolVerdict,
+  type Exchange,
+  insideHome,
+  lastExchange,
+  listAgents,
+  loadAgent,
+} from './agents.js'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir, uptime } from 'node:os'
@@ -391,8 +401,49 @@ function groupName(group: string): { name: string; source: GroupNameSource } {
 /** How a group is shown anywhere — turn context, cards, forwards, tool output. */
 const groupLabel = (group: string) => groupName(group).name
 
-/** A conversation as named to people and agents: '私聊', or '群 ' and its label. */
+// ------------------------------------------------------------ private agents
+//
+// The private chat is served by the backend itself, or by one agent the owner
+// switched it to with /agent. Each agent is a conversation of its own, sharing
+// the private chat's output; which one the owner's messages go to is ACTIVE_AGENT.
+// Everything that is not the owner talking — the wake note, other
+// conversations' messages — goes to the backend's own conversation regardless.
+
+const AGENTS_DIR = join(STATE_DIR, 'agents')
+const AGENT_PREFIX = `${PRIVATE_KEY}:`
+const ACTIVE_AGENT = 'active_agent'
+const AGENT_CONTEXT = readFileSync(fileURLToPath(new URL('./agent-context.md', import.meta.url)), 'utf8').trim()
+
+const agentIdOf = (key: string): string | null => (key.startsWith(AGENT_PREFIX) ? key.slice(AGENT_PREFIX.length) : null)
+/** The agent the private chat is switched to, or null for the backend itself. */
+const activeAgentId = (): string | null => (BACKEND === 'claude' ? readMeta(ACTIVE_AGENT) : null)
+
+/** The agent's own model, or null when its file names none or cannot be read. */
+function agentModel(key: string): string | null {
+  const id = agentIdOf(key)
+  if (!id) return null
+  try {
+    return loadAgent(AGENTS_DIR, id).model
+  } catch {
+    return null
+  }
+}
+
+function agentName(id: string): string {
+  try {
+    return loadAgent(AGENTS_DIR, id).name
+  } catch {
+    return id
+  }
+}
+
+/**
+ * A conversation as named to people and agents: '私聊', with the agent's name
+ * when one serves it, or '群 ' and its label.
+ */
 function conversationLabel(key: string): string {
+  const agent = agentIdOf(key)
+  if (agent) return `私聊（${agentName(agent)}）`
   return key.startsWith(GROUP_PREFIX) ? `群 ${groupLabel(key.slice(GROUP_PREFIX.length))}` : '私聊'
 }
 
@@ -697,7 +748,8 @@ class Conversation {
     this.chat = chat
     const saved = loadConversationState(key)
     const group = key.startsWith(GROUP_PREFIX) ? key.slice(GROUP_PREFIX.length) : null
-    this.workdir = saved.workdir ?? (group ? groupWorkdir(group) : (process.env.QQ_BRIDGE_CWD ?? homedir()))
+    const agent = agentIdOf(key)
+    this.workdir = agent ? agentHome(AGENTS_DIR, agent) : saved.workdir ?? (group ? groupWorkdir(group) : (process.env.QQ_BRIDGE_CWD ?? homedir()))
     if (group && !saved.workdir) mkdirSync(this.workdir, { recursive: true })
     const mode = saved.permission_mode ?? process.env.QQ_PERMISSION_MODE ?? 'auto'
     // bypassPermissions is the owner's, in private chat: in a group non-owner
@@ -706,11 +758,11 @@ class Conversation {
     // must never be launched with it, whatever its state or the env says.
     this.permissionMode = BACKEND === 'codex'
       ? initialCodexMode(Boolean(group), saved.permission_mode, process.env.QQ_PERMISSION_MODE)
-      : group && mode === 'bypassPermissions' ? 'auto' : mode
+      : agent ? 'default' : group && mode === 'bypassPermissions' ? 'auto' : mode
     this.approvalMode = initialCodexApprovalMode(Boolean(group), saved.approval_mode)
     this.model = saved.model ?? null
     this.effort = saved.effort ?? null
-    this.traceLevel = saved.trace_level ?? (group ? 'off' : 'full')
+    this.traceLevel = saved.trace_level ?? (group || agent ? 'off' : 'full')
     this.name = saved.name ?? null
     this.qqName = saved.qq_name ?? null
     this.trusted = saved.trusted ?? false
@@ -875,6 +927,49 @@ function privateConversation(): Conversation {
   return openConversation(PRIVATE_KEY, privateChat)
 }
 
+const agentConversation = (id: string) => openConversation(`${AGENT_PREFIX}${id}`, privateChat)
+
+/** The conversation the owner's private messages go to. Throws when its agent's file is gone or broken. */
+function activeConversation(): Conversation {
+  const id = activeAgentId()
+  if (!id) return privateConversation()
+  loadAgent(AGENTS_DIR, id)
+  return agentConversation(id)
+}
+
+/** Whether `conv` could still write to the chat, or is waiting on the owner. */
+function working(conv: Conversation): boolean {
+  return conv.inTurn || conv.owed.size > 0 || conv.backgroundTasks() > 0 || conv.queue.size > 0 ||
+    [...pendingApprovals.values()].some(p => p.conversation === conv.key) ||
+    [...pendingQuestions.values()].some(q => q.conversation === conv.key && !q.buttonsOnly)
+}
+
+async function readLastExchange(conv: Conversation): Promise<Exchange | null> {
+  const session = conv.sessionId()
+  if (!session) return null
+  try {
+    return lastExchange(await getSessionMessages(session, { dir: conv.workdir }))
+  } catch (err) {
+    log(`[${conv.key}] could not read the last exchange:`, err)
+    return null
+  }
+}
+
+/** Point the private chat at agent `id`, or at the backend itself with null. */
+async function switchAgent(id: string | null): Promise<AgentSwitch> {
+  const from = activeAgentId()
+  if (from === id) return { status: 'same' }
+  const leaving = from ? agentConversation(from) : privateConversation()
+  if (working(leaving)) return { status: 'busy' }
+  const target = id ? agentConversation(id) : privateConversation()
+  writeMeta(ACTIVE_AGENT, id)
+  // The backend's own session stays up: the wake note and other
+  // conversations' messages reach it whoever is active.
+  if (from) park(leaving, 'the owner switched away')
+  log(`private chat switched: ${from ?? '(backend)'} → ${id ?? '(backend)'}`)
+  return { status: 'switched', hasSession: target.sessionId() !== null, last: await readLastExchange(target) }
+}
+
 /**
  * Opening one is also a sighting: a group reached only by qq_message_agent
  * still gets its name looked up.
@@ -912,6 +1007,12 @@ const xmlAttr = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
  * one the operator is reading them in with no record.
  */
 function withCommandLog(conv: Conversation, text: string): string {
+  // Bridge business means nothing to an agent playing someone, and pulls it out of the part.
+  if (agentIdOf(conv.key)) {
+    conv.commandLog.length = 0
+    conv.restartNotice = null
+    return text
+  }
   const relayed = conv.key === PRIVATE_KEY ? drainRelayed() : []
   const context = drainContextChange(conv)
   const restarted = drainRestartNotice(conv)
@@ -1170,7 +1271,9 @@ function supersedeQuestions(conv: Conversation, openid: string): void {
  */
 function originNote(conv: Conversation): string | null {
   const group = groupOf(conv)
-  return group ? `（来自群 ${groupLabel(group)} 的会话）` : null
+  if (group) return `（来自群 ${groupLabel(group)} 的会话）`
+  if (agentIdOf(conv.key)) return `（来自 ${conversationLabel(conv.key)}）`
+  return activeAgentId() ? '（来自 Claude Code 本体，不是当前人格）' : null
 }
 
 /**
@@ -1178,7 +1281,8 @@ function originNote(conv: Conversation): string | null {
  * conversation raised takes a typed answer; see handleMessage.
  */
 function answerHint(conv: Conversation, typed: string): string {
-  return groupOf(conv) ? '群里发起，请点按钮' : typed
+  if (groupOf(conv)) return '群里发起，请点按钮'
+  return (activeAgentId() ?? null) === agentIdOf(conv.key) ? typed : '请点按钮'
 }
 
 /** Strip control and bidi characters: tool input is untrusted text. */
@@ -1572,7 +1676,8 @@ function qqToolsFor(conv: Conversation) {
         { text: z.string().min(1).describe('What to post, markdown as in an ordinary reply') },
         async ({ text }) => {
           try {
-            await deliverReply(conv, stripFinalMarker(text).trim())
+            const said = stripFinalMarker(text).trim()
+            await deliverReply(conv, conv.key === PRIVATE_KEY && activeAgentId() ? `**【Claude Code】**\n${said}` : said)
           } catch (err) {
             return { content: [{ type: 'text' as const, text: `Not posted: ${err}` }], isError: true }
           }
@@ -1674,7 +1779,8 @@ function knownConversationKeys(): string[] {
   for (const key of conversations.keys()) keys.add(key)
   for (const key of conversationKeys()) keys.add(key)
   for (const g of history.groups()) keys.add(groupKey(g.group_openid))
-  return [...keys]
+  // Private agents are the owner's to talk to, not colleagues to hand work to.
+  return [...keys].filter(key => agentIdOf(key) === null)
 }
 
 function conversationStatus(key: string): 'running' | 'idle' | 'waiting' | 'parked' {
@@ -1802,7 +1908,22 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
 
   currentUser = msg.openid
   rememberInbound(msg.openid, msg.id)
-  const conv = privateConversation()
+  let conv: Conversation
+  try {
+    conv = activeConversation()
+  } catch (err) {
+    const id = activeAgentId()!
+    writeMeta(ACTIVE_AGENT, null)
+    const broken = conversations.get(`${AGENT_PREFIX}${id}`)
+    if (broken) park(broken, 'its file cannot be used')
+    log(`agent ${id} cannot be used, back to the backend:`, err)
+    await sendToQQ(
+      msg.openid,
+      `⚠️ Agent ${id} 的文件用不了（${err instanceof Error ? err.message : err}），已切回 Claude Code。刚才那条消息没有投递。`,
+      msg.id,
+    )
+    return
+  }
 
   // A stream is bound to the inbound message it replies to and cannot be moved
   // to a newer one, so the reply above goes on growing over the operator's
@@ -1827,7 +1948,7 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
   // buttons only — this chat is the private agent's, and text taken as a
   // group's answer would reach neither agent as what it was meant to be.
   const short = APPROVAL_REPLY_RE.exec(msg.content)
-  const approval = [...pendingApprovals.keys()].find(id => pendingApprovals.get(id)!.conversation === PRIVATE_KEY)
+  const approval = [...pendingApprovals.keys()].find(id => pendingApprovals.get(id)!.conversation === conv.key)
   if (short && approval) {
     settleApproval(approval, short[1].toLowerCase().startsWith('y'))
     return
@@ -1838,7 +1959,7 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
   // so `/model` followed by an unrelated sentence answers neither — the
   // sentence reaches the agent, and the buttons stay clickable until they
   // time out. Passing an argument stays possible the obvious way: /model sonnet.
-  const answering = [...pendingQuestions.entries()].find(([, q]) => !q.buttonsOnly && q.conversation === PRIVATE_KEY)
+  const answering = [...pendingQuestions.entries()].find(([, q]) => !q.buttonsOnly && q.conversation === conv.key)
   if (answering) {
     const [id, q] = answering
     const letter = /^\s*([A-Za-z])\s*$/.exec(msg.content)
@@ -1861,6 +1982,7 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
   conv.chain = { id: randomId(), depth: 0, origin: { speaker, where: '私聊', text: said } }
   const uuid = enqueue(conv, withCommandLog(conv, wrapped), images)
   if (!speaker.isOwner) conv.fromOthers.add(uuid)
+  ensureServing(conv)
 }
 
 /** How a /compact ended. */
@@ -2220,7 +2342,7 @@ async function handleButton(click: ButtonClick): Promise<number> {
  * conversation may not have been opened in this process yet.
  */
 function effectiveModel(conv: Conversation): string | null {
-  return conv.model ?? readConversation(PRIVATE_KEY).model ?? null
+  return conv.model ?? agentModel(conv.key) ?? readConversation(PRIVATE_KEY).model ?? null
 }
 
 /**
@@ -2241,7 +2363,7 @@ function setConversationModel(conv: Conversation, model: string | null): string 
     return effective
   }
   for (const other of conversations.values()) {
-    if (other !== conv && other.model === null) void follow(other)
+    if (other !== conv && other.model === null && !agentModel(other.key)) void follow(other)
   }
   return effective
 }
@@ -2340,6 +2462,10 @@ function commandDeps(conv: Conversation, origin: CommandOrigin): CommandDeps {
     query: () => conv.query,
     backend: BACKEND,
     listSessions: dir => BACKEND === 'codex' ? listCodexSessions(dir) : listSessions({ dir, limit: 6 }),
+    listAgents: () => listAgents(AGENTS_DIR),
+    agentsDir: AGENTS_DIR,
+    agent: () => agentIdOf(conv.key),
+    switchAgent,
     workdir: () => conv.workdir,
     setWorkdir: path => conv.setWorkdir(path),
     // With no live session — not started yet, waiting for a slot, or parked —
@@ -2543,6 +2669,13 @@ function summariseResult(name: string, content: unknown): string | null {
   return shown.join('\n')
 }
 
+/** An agent sends files from its own home only; its MEDIA lines pass no tool check. */
+function maySend(conv: Conversation, path: string): boolean {
+  if (!agentIdOf(conv.key) || insideHome(conv.workdir, nativePath(path, conv.workdir))) return true
+  log(`[${conv.key}] refused to send a file outside its home: ${path}`)
+  return false
+}
+
 /**
  * The markdown line that shows the image at `path` in place, or null when it
  * has to go as an attachment instead: not an image the material library
@@ -2551,6 +2684,7 @@ function summariseResult(name: string, content: unknown): string | null {
  */
 async function inlineImage(conv: Conversation, path: string): Promise<string | null> {
   try {
+    if (!maySend(conv, path)) return null
     const line = await uploadInlineImage(nativePath(path, conv.workdir))
     if (line) log(`inlined image ${path}`)
     return line
@@ -2588,6 +2722,7 @@ async function deliverReply(conv: Conversation, text: string): Promise<void> {
   if (remaining && !asCaption) await conv.chat.send(remaining)
 
   for (const [i, path] of paths.entries()) {
+    if (!maySend(conv, path)) continue
     try {
       await conv.chat.sendFile(nativePath(path, conv.workdir), asCaption && i === 0 ? remaining : undefined)
       log(`sent file ${path}`)
@@ -3167,7 +3302,73 @@ function stampedUuids(m: any): string[] {
   return typeof m.user_message_uuid === 'string' ? [m.user_message_uuid] : []
 }
 
+/**
+ * A session for the private agent `id`: its own prompt, tools and folder, and
+ * nothing of Claude Code's — no settings, CLAUDE.md, skills or connectors.
+ *
+ * The bridge's notes go into the agent's prompt. Do not pass them as a
+ * `systemPrompt` append: with one, the SDK opens the prompt with "You are
+ * Claude Code".
+ */
+function openAgentSession(conv: Conversation, id: string, resume: string | null) {
+  const agent = loadAgent(AGENTS_DIR, id)
+  const home = conv.workdir
+  const outside = '只能使用你自己文件夹里的文件'
+  return query({
+    prompt: conv.queue as AsyncIterable<ClaudeUserMessage>,
+    options: {
+      cwd: home,
+      settingSources: [],
+      strictMcpConfig: true,
+      skills: [],
+      permissionMode: 'default',
+      model: effectiveModel(conv) ?? undefined,
+      effort: effectiveEffort(conv) ?? undefined,
+      resume: resume ?? undefined,
+      // One fixed key: 'project' memory lives under the home, which is already the agent's own.
+      agent: 'self',
+      agents: {
+        self: {
+          description: agent.description || agent.name,
+          prompt: `${agent.prompt}\n\n${AGENT_CONTEXT}`,
+          tools: agent.tools,
+          memory: 'project',
+        },
+      },
+      includePartialMessages: true,
+      thinking: { type: 'adaptive', display: 'summarized' },
+      hooks: {
+        // Claude Code allows some reads without consulting canUseTool; this sees every call.
+        PreToolUse: [{
+          hooks: [async (input: any) =>
+            agentToolVerdict(home, input.tool_name, input.tool_input ?? {}) === 'deny'
+              ? {
+                  hookSpecificOutput: {
+                    hookEventName: 'PreToolUse' as const,
+                    permissionDecision: 'deny' as const,
+                    permissionDecisionReason: outside,
+                  },
+                }
+              : {}],
+        }],
+      },
+      canUseTool: async (toolName: string, input: Record<string, unknown>) => {
+        const verdict = agentToolVerdict(home, toolName, input)
+        if (verdict === 'deny') return { behavior: 'deny' as const, message: outside }
+        return verdict === 'allow' || await askApproval(conv, toolName, input)
+          ? { behavior: 'allow' as const, updatedInput: input }
+          : { behavior: 'deny' as const, message: '对方没有同意这次操作' }
+      },
+      mcpServers: {
+        qq: createSdkMcpServer({ ...conv.tools, tools: conv.tools.tools.filter(t => t.name === AGENT_QQ_TOOL) }),
+      },
+    } as any,
+  })
+}
+
 function openClaudeSession(conv: Conversation, resume: string | null) {
+  const agent = agentIdOf(conv.key)
+  if (agent) return openAgentSession(conv, agent, resume)
   return query({
     prompt: conv.queue as AsyncIterable<ClaudeUserMessage>,
     options: {
@@ -3511,6 +3712,7 @@ async function runSession(conv: Conversation): Promise<void> {
       path => ownMedia(() => inlineImage(conv, path)),
       path =>
         ownMedia(async () => {
+          if (!maySend(conv, path)) return
           try {
             await conv.chat.sendFile(nativePath(path, conv.workdir))
             log(`sent file ${path}`)
@@ -3904,7 +4106,11 @@ function deliverWakeNote(conv: Conversation): void {
   log(`wake note found (${note.length} chars), delivering`)
   const user = requireUser()
   const preview = note.length > WAKE_PREVIEW ? `${note.slice(0, WAKE_PREVIEW)}…` : note
-  void sendToQQ(user, `⏰ 重启后按唤醒便条自动接续：\n\n${preview}`).catch(err =>
+  // The note is the backend's to act on, and its answer must not read as the agent's.
+  const agent = activeAgentId()
+  if (agent) writeMeta(ACTIVE_AGENT, null)
+  const back = agent ? `（已从 ${agentName(agent)} 切回 Claude Code，\`/agent ${agent}\` 可以切回去）\n\n` : ''
+  void sendToQQ(user, `⏰ 重启后按唤醒便条自动接续：\n\n${back}${preview}`).catch(err =>
     log('wake notice failed:', err),
   )
   conv.chain = { id: randomId(), depth: 0, origin: null }
@@ -4067,16 +4273,16 @@ const serving = new Set<string>()
 const waiting: string[] = []
 
 const servingGroups = () =>
-  [...serving].filter(key => key !== PRIVATE_KEY).map(key => conversations.get(key)!)
+  [...serving].filter(key => key.startsWith(GROUP_PREFIX)).map(key => conversations.get(key)!)
 
 /**
  * Start `conv`'s session loop unless it has one, or queue it for a slot. The
- * private conversation's runs from startup; a group's starts when a message
- * for it arrives.
+ * private conversation's runs from startup; a group's or a private agent's
+ * starts when a message for it arrives, and only groups are limited by slots.
  */
 function ensureServing(conv: Conversation): void {
   if (serving.has(conv.key)) return
-  if (conv.key === PRIVATE_KEY || servingGroups().length < GROUP_CONCURRENCY) {
+  if (!groupOf(conv) || servingGroups().length < GROUP_CONCURRENCY) {
     startServing(conv)
     return
   }

@@ -10,6 +10,7 @@
  * the session lifecycle.
  */
 
+import type { Exchange, PrivateAgent } from './agents.js'
 import { CODEX_FULL_ACCESS, codexModes, type CodexApprovalMode } from './codex.js'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -27,6 +28,12 @@ type SessionInfo = {
   customTitle?: string | null
   summary?: string | null
 }
+
+/** How a /agent switch ended. */
+export type AgentSwitch =
+  | { status: 'same' }
+  | { status: 'busy' }
+  | { status: 'switched'; hasSession: boolean; last: Exchange | null }
 
 export type CommandDeps = {
   /** Send a message to the operator. */
@@ -48,6 +55,13 @@ export type CommandDeps = {
   query(): any | null
   backend: 'claude' | 'codex'
   listSessions(dir: string): Promise<SessionInfo[]>
+  listAgents(): { agents: PrivateAgent[]; broken: { id: string; error: string }[] }
+  /** Where agent files live, for telling the owner where to put one. */
+  agentsDir: string
+  /** The private agent this conversation belongs to, or null for the backend itself. */
+  agent(): string | null
+  /** Switch the private chat to an agent, or with null back to the backend itself. */
+  switchAgent(id: string | null): Promise<AgentSwitch>
   workdir(): string
   setWorkdir(path: string): void
   /** Tear the session down; the main loop rebuilds it. */
@@ -151,6 +165,10 @@ export type Command = {
   aliases?: string[]
   usage: string
   summary: string
+  /** Refused while a private agent is active: it would undo what confines the agent. */
+  backendOnly?: boolean
+  /** Kept out of the log the agent is shown: it concerns whom the owner talks to, not the conversation. */
+  unlogged?: boolean
   run(arg: string, deps: CommandDeps): Promise<void>
 }
 
@@ -192,6 +210,30 @@ const n = (v: number) => v.toLocaleString('en-US')
 const cell = (s: string, max = 40) => String(s ?? '').replace(/\|/g, '｜').slice(0, max)
 
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+/** One side of the last exchange, on one line: it is a reminder, not a replay. */
+const excerpt = (text: string, max = 80) => {
+  const line = text
+    .replace(/^MEDIA:.*$/gm, '[图片或文件]')
+    .replace(/<\|final_message\|>/g, '')
+    .replace(/[*_`#>|]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const chars = [...line]
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : line
+}
+
+function switchedText(name: string, { hasSession, last }: { hasSession: boolean; last: Exchange | null }): string {
+  const lines = [`已切换到 **${name}**`]
+  if (!hasSession) return [...lines, '这是一段新的对话。'].join('\n')
+  if (!last) return [...lines, '接着上次的对话。'].join('\n')
+  const at = last.at === null ? '' : `（${new Date(last.at).toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  })}）`
+  lines.push('', `上次聊到${at}：`, `> 你：${excerpt(last.user) || '[图片或文件]'}`)
+  if (last.reply) lines.push('>', `> ${name}：${excerpt(last.reply)}`)
+  return lines.join('\n')
+}
 
 async function requireQuery(deps: CommandDeps): Promise<any | null> {
   const q = deps.query()
@@ -445,6 +487,57 @@ register(
   },
 
   {
+    name: 'agent',
+    aliases: ['a'],
+    scope: 'private',
+    unlogged: true,
+    usage: '/agent [名字|default]',
+    summary: '切换私聊对象，各自接着上次聊',
+    async run(arg, deps) {
+      if (deps.backend === 'codex') {
+        await deps.reply('`/agent` 目前只支持 Claude 后端。')
+        return
+      }
+      const { agents, broken } = deps.listAgents()
+      const current = deps.agent()
+      let id: string | null
+      if (arg) {
+        const want = arg.toLowerCase()
+        const found = agents.find(a => a.id.toLowerCase() === want) ?? agents.find(a => a.name.toLowerCase() === want)
+        if (!found && want !== 'default') {
+          const bad = broken.find(b => b.id.toLowerCase() === want)
+          await deps.reply(bad ? `Agent \`${bad.id}\` 的文件用不了：${bad.error}` : `没有叫 \`${arg}\` 的 Agent，\`/agent\` 看全部。`)
+          return
+        }
+        id = found?.id ?? null
+      } else {
+        const unusable = broken.map(b => `⚠️ \`${b.id}.md\` 用不了：${b.error}`)
+        if (!agents.length && !current) {
+          await deps.reply([`还没有别的 Agent。把人设写成 \`${deps.agentsDir}/<名字>.md\` 就能切换。`, ...unusable].join('\n'))
+          return
+        }
+        const choices = [{ id: null, name: 'Claude Code', description: '本体' }, ...agents]
+        const idx = await deps.askChoice(choices.map(c => c.name), () =>
+          [
+            '**想和谁聊？**',
+            '',
+            ...choices.map(c => `- ${c.name}${c.id === current ? '（当前）' : ''}${c.description ? `：${c.description}` : ''}`),
+            ...unusable,
+          ].join('\n'),
+        )
+        if (idx < 0) return
+        id = choices[idx].id
+      }
+
+      const name = agents.find(a => a.id === id)?.name ?? 'Claude Code'
+      const result = await deps.switchAgent(id)
+      if (result.status === 'same') await deps.reply(`现在就是 **${name}**。`)
+      else if (result.status === 'busy') await deps.reply('当前这位还在忙，等它做完，或者先 `/stop` 再切换。')
+      else await deps.reply(switchedText(name, result))
+    },
+  },
+
+  {
     name: 'compact',
     usage: '/compact',
     summary: '压缩上下文',
@@ -626,6 +719,7 @@ register(
 
   {
     name: 'mode',
+    backendOnly: true,
     aliases: ['perm'],
     usage: '/mode [模式|approval]',
     summary: '选择沙箱模式或 Codex 审核方式',
@@ -833,6 +927,7 @@ register(
 
   {
     name: 'cwd',
+    backendOnly: true,
     aliases: ['cd'],
     usage: '/cwd [路径]',
     summary: '查看或切换工作目录（保留上下文）',
@@ -866,6 +961,7 @@ register(
       await deps.reply(
         [
           '**桥接状态**',
+          ...(deps.agent() ? [`当前 Agent：\`${deps.agent()}\``] : []),
           `工作目录：\`${deps.workdir()}\``,
           `会话：\`${deps.sessionId() ?? '(新会话)'}\``,
           `权限模式：\`${deps.permissionMode()}\``,
@@ -1250,7 +1346,8 @@ async function groupInfoText(deps: CommandDeps): Promise<string> {
 /**
  * Commands the agent may run for the owner through qq_command: the ones that
  * only change settings. Left out on purpose: those that tear down the
- * session the agent is running in (/clear, /resume, /cwd, /stop), /restart,
+ * session the agent is running in (/clear, /resume, /cwd, /stop) or switch the
+ * chat away from it (/agent), /restart,
  * which has qq_restart, and /mode and /model — a model raising its own
  * permissions is the owner's call, typed by the owner.
  */
@@ -1280,9 +1377,13 @@ export async function dispatch(text: string, deps: CommandDeps): Promise<boolean
     )
     return true
   }
+  if (cmd.backendOnly && deps.agent()) {
+    await deps.reply(`\`/${cmd.name}\` 只对 Claude Code 本体有效，先 \`/agent default\` 切回去。`)
+    return true
+  }
   // Recorded before running: a command that throws still happened, and the
   // agent is better off knowing it was attempted.
-  deps.recordCommand(cmd.name, arg)
+  if (!cmd.unlogged) deps.recordCommand(cmd.name, arg)
 
   try {
     await cmd.run(arg, deps)

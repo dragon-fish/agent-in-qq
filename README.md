@@ -26,7 +26,7 @@ Codex 的凭据和启动方式见[配置第二个 Codex bot](#配置第二个-co
   所以长任务不会把答案埋掉，也不额外花消息条数。`/verbose` 可切三档：完整过程 / 只报进度 / 只要答案
 - **审批**：人工审批发到主人私聊，点「允许」或「拒绝」。Claude 默认 `auto`。Codex 默认工作区可写，私聊和群聊均由 Codex 自动审核，可用 `/mode approval` 切换。
 - **提问**：agent 需要你拿主意时，可以通过 `qq_ask` 推一组按钮。
-- **斜杠指令**：`/ping` `/help` `/stop` `/clear` `/compact` `/context` `/usage` `/model` `/effort` `/mode` `/verbose` `/resume` `/cwd` `/status` `/version` `/op` `/nick` `/user` `/group` `/restart`。
+- **斜杠指令**：`/ping` `/help` `/stop` `/clear` `/agent` `/compact` `/context` `/usage` `/model` `/effort` `/mode` `/verbose` `/resume` `/cwd` `/status` `/version` `/op` `/nick` `/user` `/group` `/restart`。
   `/ping` 空闲时回复 `pong`；有发送流时结束旧流并回复 `re-streaming`，后续输出走新流，模型任务继续。
   `/ping 任意参数` 在没有发送流时，还会完整重发最近一条已完成的正文（不含思考和工具日志，按对话缓存，重启后清空）。
   `/restart [--delay 秒数] [附言]`（别名 `/reload`）重启进程、加载新代码，默认立即，延迟允许 0–300 的整数秒。只限主人私聊，并且必须以服务方式运行（launchd 或 Windows 计划任务）。
@@ -34,10 +34,26 @@ Codex 的凭据和启动方式见[配置第二个 Codex bot](#配置第二个-co
   Codex 的动态工具随会话创建保存：此前创建的旧会话不会自动获得新工具；需要使用时由主人 `/clear` 新建会话。已包含工具的会话可正常恢复。
   `/restart 附言` 会把附言写进唤醒便条 `wake.md`：新进程起来后若该文件非空，就把内容交给私聊里的 agent 自动接续并
   通知你，随后清空文件，原文留在 `wake.md.last`。agent 自己重启前也会往里写交接。
-  `/restart`、`/resume` 是进程级命令，只能在私聊里用；`/group` 只能在群里用；其余命令作用于发出它的那个对话。
+  `/restart`、`/resume`、`/agent` 只能在私聊里用；`/group` 只能在群里用；其余命令作用于发出它的那个对话。
   启动时自动注册进 QQ 的指令面板（私聊、群各一份，群面板只列群里能用的），在聊天里点「/」直接选。
   常用的另有手打别名（`/cl` `/new` → `/clear`，`/cd` → `/cwd`，`/ctx` → `/context` 等，`/help` 里列全）；
   别名不进面板，撞上正式命令名时正式的优先
+- **换个人聊**（仅 Claude 后端的私聊）：`/agent` 选人，`/agent <名字>` 切换，`/agent default` 回到 Claude Code。
+  每位有自己的会话和记忆，切回来接着上次聊，切换时会提示上次聊到哪；`/clear` 只清当前这位的对话。
+  人格写成 `<状态目录>/agents/<名字>.md`，格式和 Claude Code 的 agent 文件一样：
+
+  ```markdown
+  ---
+  name: Nico
+  description: 陪聊
+  ---
+
+  你是 Nico，……
+  ```
+
+  可选字段 `model` 和 `tools`。默认工具是联网搜索、打开网页、按钮提问，以及读写自己的文件夹 `agents/<名字>/`，都不弹审批；
+  文件夹外的文件一律拒绝。表情包也放在这个文件夹里。改了人设后 `/clear` 才生效。
+  不要放进 `~/.claude/agents/`：那里的 agent 会被本机所有 Claude 会话当成子代理派出去
 - **图片进出**：发图给它看；它用**顶头独占一行**的 `MEDIA:/绝对路径` 把文件发回来，文件会插在正文
   对应的位置而不是堆在末尾。10MB 以内的 png/jpeg/gif/webp 直接嵌在消息正文里，几张都行；其他文件
   作为附件发送，一条消息只能带一个附件，所以多个文件它会打包成 zip——手机 QQ 能直接预览 zip 里的
