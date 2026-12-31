@@ -21,6 +21,7 @@ import { homedir, uptime } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { History } from './history.js'
+import { addLoop, addOnce, cancelTimer, describeTimer, due, listTimers, QuietFilter, settle, stripQuiet, timerReply, wrapFiring } from './timers.js'
 import { digest, type Given, loadGiven, missing, saveGiven } from './given.js'
 import { nativePath } from './paths.js'
 import { buildKit, insideHome, loadPersona, PERSONA_CLOCK, PERSONA_QQ_TOOL, personaHome, personaToolVerdict } from './persona.js'
@@ -77,6 +78,7 @@ import {
   fetchGroupInfo,
   fetchImage,
   groupReplyTarget,
+  gatewayOpen,
   HAS_CREDENTIALS,
   isAllowed,
   isOp,
@@ -607,7 +609,7 @@ class Conversation {
     return this.fromOthers.size > 0
   }
   /** Who the turn under way answers, as Claude Code reports taking messages; cleared by its result. */
-  turn: Record<InputKind, boolean> = { human: false, agent: false }
+  turn: Record<InputKind, boolean> = { human: false, agent: false, timer: false }
   /** When anything last happened here — a message in, or anything from the session. 0 for never. */
   lastActivity = 0
   /** Tasks of the live session still running: subagents, background shells, monitors. Assigned per session by `runSession`. */
@@ -761,9 +763,13 @@ class Conversation {
    *
    * A turn that took no message — one a finished background task started — is
    * classed by the turn that launched the task; see runSession.
+   *
+   * A turn one of the persona's timers started is not streamed either: its
+   * text is held until the turn ends, since its last words may take it all
+   * back; see `releaseHeld` in runSession.
    */
   silent(): boolean {
-    return this.turn.agent && !this.turn.human
+    return (this.turn.agent || this.turn.timer) && !this.turn.human
   }
 
   /**
@@ -880,8 +886,8 @@ class Conversation {
   }
 }
 
-/** Who sent a message: a QQ message or the wake note, or another conversation's agent. */
-type InputKind = 'human' | 'agent'
+/** Who sent a message: a QQ message or the wake note, another conversation's agent, or a timer of the persona's. */
+type InputKind = 'human' | 'agent' | 'timer'
 
 /** See `Conversation.chain`. `origin` is null when no QQ message began it. */
 type Chain = { id: string; depth: number; origin: Origin | null }
@@ -3273,6 +3279,50 @@ function stampedUuids(m: any): string[] {
   return typeof m.user_message_uuid === 'string' ? [m.user_message_uuid] : []
 }
 
+/** Run one timer tool; what a refusal says goes back to the persona as it is. */
+async function timerResult(run: () => string) {
+  try {
+    return { content: [{ type: 'text' as const, text: run() }] }
+  } catch (err) {
+    return { content: [{ type: 'text' as const, text: err instanceof Error ? err.message : String(err) }], isError: true }
+  }
+}
+
+const TIMER_NOTE = 'What you want to know when it wakes you: what it is for, in your own words'
+
+const timerTools = [
+  tool(
+    'timer_loop',
+    'Set a timer that wakes you again and again, so you can speak first or, just as well, say nothing. Runs are at least 4 hours apart. ' +
+      'Up to 10 timers at once. A value out of range is refused, never adjusted.',
+    {
+      cron: z.string().describe('"minute hour day-of-month month day-of-week", local time: "0 9 * * *" is every day at 9:00, "0 9 5 3 *" every March 5'),
+      note: z.string().describe(TIMER_NOTE),
+      window_minutes: z.number().optional().describe('0 to 180: each run goes off at a random moment within this many minutes from the cron time, drawn anew each time. "0 9 * * *" with 60 is some time between 9:00 and 10:00 every day. Default 0, on the minute'),
+      until: z.string().optional().describe('Local time YYYY-MM-DD HH:MM; no run is planned after it. Left out, it goes on until cancelled'),
+    },
+    input => timerResult(() => `Set.\n${describeTimer(addLoop(randomId(), input, Date.now()))}`),
+  ),
+  tool(
+    'timer_once',
+    'Set a timer that wakes you once, from 1 minute to 30 days ahead, to speak first or say nothing. Give in_minutes or at. ' +
+      'Up to 10 timers at once. A value out of range is refused, never adjusted.',
+    {
+      note: z.string().describe(TIMER_NOTE),
+      in_minutes: z.number().optional().describe('Whole minutes from now'),
+      at: z.string().optional().describe('Local time, YYYY-MM-DD HH:MM'),
+    },
+    input => timerResult(() => `Set.\n${describeTimer(addOnce(randomId(), input, Date.now()))}`),
+  ),
+  tool('timer_list', 'Your timers, soonest first.', {}, () =>
+    timerResult(() => listTimers().map(describeTimer).join('\n') || 'You have no timers.')),
+  tool('timer_cancel', 'Cancel one of your timers.', { id: z.string() }, ({ id }) =>
+    timerResult(() => {
+      cancelTimer(id)
+      return `Cancelled ${id}.`
+    })),
+]
+
 /**
  * A session for the persona: its own prompt, tools and folder, and
  * nothing of Claude Code's — no settings, CLAUDE.md, skills or connectors.
@@ -3345,6 +3395,7 @@ function openPersonaSession(conv: Conversation, resume: string | null) {
             tool(PERSONA_CLOCK, 'The date and time now.', {}, async () => ({
               content: [{ type: 'text' as const, text: fullTime(Date.now()) }],
             })),
+            ...timerTools,
           ],
         }),
       },
@@ -3443,7 +3494,7 @@ async function runSession(conv: Conversation): Promise<void> {
   // is still queued is owed an answer by this one. Settled before query()
   // exists: the queue may be read from the moment it does.
   conv.inTurn = false
-  conv.turn = { human: false, agent: false }
+  conv.turn = { human: false, agent: false, timer: false }
   const queued = conv.queue.bufferedUuids()
   for (const id of conv.owed.keys()) if (!queued.has(id)) conv.owed.delete(id)
 
@@ -3474,6 +3525,7 @@ async function runSession(conv: Conversation): Promise<void> {
    * well finds that stream already closed and only disappears.
    */
   const finalSplit = new FinalMarkerSplitter()
+  const quietFilter = PERSONA ? new QuietFilter() : null
   /** Just sealed for the conclusion: its leading blank lines are not worth a message. */
   let trimAfterFinal = false
 
@@ -3558,7 +3610,7 @@ async function runSession(conv: Conversation): Promise<void> {
 
   /** Streamed text, cut where the agent marked its conclusion. */
   async function streamProse(text: string): Promise<void> {
-    for (const piece of finalSplit.push(text)) {
+    for (const piece of finalSplit.push(quietFilter ? quietFilter.push(text) : text)) {
       if (piece === FINAL) await sealForFinal()
       else await proseAfterFinal(piece)
     }
@@ -3566,8 +3618,26 @@ async function runSession(conv: Conversation): Promise<void> {
 
   /** The text is over: a held-back tail that never became the marker is text after all. */
   async function flushProse(): Promise<void> {
+    const unquieted = quietFilter?.flush()
+    if (unquieted) await streamProse(unquieted)
     const rest = finalSplit.flush()
     if (rest) await proseAfterFinal(rest)
+  }
+
+  /** What a turn started by a timer has said so far. */
+  let held: string[] = []
+
+  /** Send what such a turn said, once it is over or someone joined it. */
+  async function releaseHeld(): Promise<void> {
+    const text = timerReply(held)
+    held = []
+    if (!text) return
+    conv.lastContent = stripFinalMarker(text)
+    try {
+      await deliverReply(conv, conv.lastContent)
+    } catch (err) {
+      log('failed to deliver reply:', err)
+    }
   }
 
   async function proseAfterFinal(text: string): Promise<void> {
@@ -3760,6 +3830,7 @@ async function runSession(conv: Conversation): Promise<void> {
       if (m.state === 'started') {
         conv.take(m.command_uuid)
         if (m.steered) await closeStreamer('operator message joins')
+        if (held.length && !conv.silent()) await releaseHeld()
       } else if (m.state === 'completed' || m.state === 'cancelled') conv.owed.delete(m.command_uuid)
       continue
     }
@@ -3881,7 +3952,7 @@ async function runSession(conv: Conversation): Promise<void> {
         // was queued. A turn that took no message was started by these.
         const woke = wakes
         wakes = []
-        if (!conv.turn.human && !conv.turn.agent) for (const kind of woke) conv.turn[kind] = true
+        if (!conv.turn.human && !conv.turn.agent && !conv.turn.timer) for (const kind of woke) conv.turn[kind] = true
       }
       if (ev?.type === 'content_block_delta') {
         if (ev.delta?.type === 'text_delta') blockTextChars += ev.delta.text.length
@@ -3942,7 +4013,7 @@ async function runSession(conv: Conversation): Promise<void> {
         .map((b: { text: string }) => b.text)
         .join('')
       await flushProse()
-      if (content.trim() && !conv.silent()) conv.lastContent = stripFinalMarker(content)
+      if (content.trim() && !conv.silent()) conv.lastContent = stripFinalMarker(PERSONA ? stripQuiet(content) : content)
       // The finished message arrives after its deltas. Its text is only needed
       // when the stream never got off the ground — then this is where the whole
       // thing goes out the old way. Its tool calls, though, are needed every
@@ -3970,15 +4041,18 @@ async function runSession(conv: Conversation): Promise<void> {
       }
       for (const b of m.message?.content ?? []) {
         if (b.type === 'text' && b.text.trim() && conv.silent()) {
-          log(`[${conv.key}] silent turn: ${b.text.length} chars not posted`)
+          if (conv.turn.timer) held.push(b.text)
+          else log(`[${conv.key}] silent turn: ${b.text.length} chars not posted`)
         } else if (b.type === 'text' && b.text.trim() && !streamedText) {
           try {
-            await deliverReply(conv, stripFinalMarker(b.text).trim())
+            await deliverReply(conv, stripFinalMarker(PERSONA ? stripQuiet(b.text) : b.text).trim())
           } catch (err) {
             log('failed to deliver reply:', err)
           }
         } else if (b.type === 'tool_use') {
           toolNames.set(b.id, b.name)
+          // The question is posted at once; what led up to it goes first.
+          if (held.length && b.name === `mcp__qq__${PERSONA_QQ_TOOL}`) await releaseHeld()
           if (conv.traceLevel === 'full') {
             const line = summariseTool(b.name, b.input ?? {}, conv.workdir)
             if (line) {
@@ -4044,6 +4118,7 @@ async function runSession(conv: Conversation): Promise<void> {
       await flushProse()
       trimAfterFinal = false
       await closeStreamer('turn end')
+      await releaseHeld()
       block = null
       streamedText = false
       proseStartPending = true
@@ -4060,7 +4135,7 @@ async function runSession(conv: Conversation): Promise<void> {
       for (const id of settled) conv.owed.delete(id)
       // A Claude Code that reports neither covers everything handed over by now.
       if (!reportsMessages && !settled.length) conv.owed.clear()
-      conv.turn = { human: false, agent: false }
+      conv.turn = { human: false, agent: false, timer: false }
       log(`[${conv.key}] turn finished: ${m.subtype}, turns=${m.num_turns}`)
     }
   }
@@ -4119,6 +4194,37 @@ function deliverWakeNote(conv: Conversation): void {
     ),
     [],
   )
+}
+
+// ---------------------------------------------------------- persona timers
+
+const TIMER_POLL_MS = 15_000
+/** How long a loop leaves a conversation alone after anything was said in it. */
+const TIMER_QUIET_MS = 10 * 60_000
+/** After the machine wakes, how long the network gets to come back. */
+const TIMER_WAKE_MS = 30_000
+
+/** Hand the persona its timers as they come due, one at a time. */
+function pollTimers(conv: Conversation): void {
+  let last = Date.now()
+  let wokeAt = 0
+  setInterval(() => {
+    const now = Date.now()
+    if (now - last > TIMER_POLL_MS * 4) wokeAt = now
+    last = now
+    if (now - wokeAt < TIMER_WAKE_MS || !gatewayOpen() || !conv.query || conv.busy()) return
+    try {
+      const firing = due(now, now - conv.lastActivity >= TIMER_QUIET_MS)
+      if (!firing) return
+      // Settled first: one that took the bridge down with it would otherwise do so on every start.
+      settle(firing, now)
+      log(`timer ${firing.timer.id} goes off`)
+      conv.chain = { id: randomId(), depth: 0, origin: null }
+      enqueue(conv, wrapFiring(firing, now), [], 'timer')
+    } catch (err) {
+      log('timers not checked:', err)
+    }
+  }, TIMER_POLL_MS).unref()
 }
 
 // ------------------------------------------------------------ crash rollback
@@ -4501,6 +4607,7 @@ async function main(): Promise<void> {
       .catch(err => log(`command panel sync failed for ${scope}, keeping the existing one:`, err))
   }
 
+  if (PERSONA) pollTimers(priv)
   serving.add(priv.key)
   await serve(priv)
 }

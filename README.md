@@ -95,9 +95,10 @@ QQ 网关、消息路由、会话队列、卡片和回复共用。每个进程�
 | `src/commands.ts` | 斜杠指令注册表                                  |
 | `src/turn.ts`     | 哪些群消息触发一轮、何时停止回应 bot、消息和会话留言怎么包装给 agent |
 | `src/persona.ts`  | 人格模式：`soul.md`、目录和工具限制   |
+| `src/timers.ts`   | 人格模式的定时器：规则、存储、`<quiet>`         |
 | `src/profile.ts`  | 私聊的人设 `profile.md`                         |
 | `src/history.ts`  | 群消息历史（`node:sqlite`）                     |
-| `src/state.ts`    | 持久状态：会话设置、群记忆、名单、配额（`node:sqlite`） |
+| `src/state.ts`    | 持久状态：会话设置、群记忆、名单、配额、定时器（`node:sqlite`） |
 | `src/notify.ts`   | 单向通知入口，不经过主进程                      |
 | `src/onboard.ts`  | 扫码配置                                        |
 | `src/panel.ts`    | 把斜杠指令注册进 QQ 指令面板                    |
@@ -319,6 +320,8 @@ service/install.sh
 你也可以直接编辑这个文件，发 `/clear` 后生效；删掉就从空白重新开始。
 
 - 角色能联网、发图、用按钮提问，并读写 `<状态目录>/home/`，记忆也存在那里；这个目录以外的文件读不到也发不出。
+- 角色能给自己设定时器，到点主动找你说话，也可以醒来后决定不打扰。循环的写 cron，两次至少隔 4 小时，可以在一段时间里随机挑一刻；
+  单次的最远 30 天。最多 10 个，存在 `state.db`，重启和 `/clear` 都不丢；停机或休眠时错过的，恢复后补一次。想看或取消，直接跟它说。
 - 要给它更多能力，在 `.env` 里写（逗号分隔，重启生效）：`QQ_PERSONA_EXTRA_TOOLS=Bash` 增加工具，每次调用都要你审批；
   `QQ_PERSONA_SKILLS=some-skill` 按目录名从 `~/.claude/skills/` 点名 skill，只读。
 - 不理会群消息，也没有 `/mode`、`/cwd` 和群管理指令。重启便条只发给你，不告诉角色。

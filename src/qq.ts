@@ -2024,6 +2024,9 @@ export async function connectGateway(handlers: GatewayHandlers, attempt = 0): Pr
   }
 }
 
+/** Whether QQ is connected right now, which also says the network is up. */
+export const gatewayOpen = (): boolean => gw.ws?.readyState === WebSocket.OPEN
+
 export function closeGateway(): void {
   gw.closed = true
   if (gw.heartbeat) clearInterval(gw.heartbeat)

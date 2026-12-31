@@ -32,7 +32,10 @@ export const PERSONA_QQ_TOOL = 'qq_ask'
  */
 export const PERSONA_CLOCK = 'clock'
 
-const OWN_TOOLS = [PERSONA_QQ_TOOL, PERSONA_CLOCK].map(name => `mcp__qq__${name}`)
+/** Its timers; see timers.ts. */
+const PERSONA_TIMERS = ['timer_loop', 'timer_once', 'timer_list', 'timer_cancel']
+
+const OWN_TOOLS = [PERSONA_QQ_TOOL, PERSONA_CLOCK, ...PERSONA_TIMERS].map(name => `mcp__qq__${name}`)
 
 export const DEFAULT_TOOLS = ['WebSearch', 'WebFetch', 'Read', 'Write', 'Edit', 'Glob', 'Grep', ...OWN_TOOLS]
 

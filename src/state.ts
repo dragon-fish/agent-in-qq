@@ -1,7 +1,7 @@
 /**
  * The bridge's persistent state: per-conversation settings, group memory, the
- * access lists, open-group quota, passive-reply quota and the notify rate
- * log, in one SQLite database in the state directory.
+ * access lists, open-group quota, passive-reply quota, a persona's timers and
+ * the notify rate log, in one SQLite database in the state directory.
  *
  * Kept apart from history.db on purpose: group agents are told they may open
  * history.db read-only themselves, and nothing here — op and ban lists, quota,
@@ -156,6 +156,15 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS notify_sent (
     at   INTEGER NOT NULL,
     hash TEXT    NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS timers (
+    id         TEXT PRIMARY KEY,
+    cron       TEXT,
+    until_at   INTEGER,
+    window     INTEGER NOT NULL,
+    note       TEXT    NOT NULL,
+    planned_at INTEGER NOT NULL,
+    fire_at    INTEGER NOT NULL
   );
 `
 
