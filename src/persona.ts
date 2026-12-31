@@ -13,8 +13,9 @@
  * commands, so a character that could write one could run anything.
  *
  * Its messages carry the time. Late at night that makes it bring up sleep, and
- * telling it not to changes nothing; the owner's hours written in the soul as a
- * plain fact stop it. That is the owner's to write, not the code's.
+ * telling it not to changes nothing. What stops it is the soul saying what being
+ * up late, or being asked about it, means to the owner; a bare "night owl" does
+ * not. That is the owner's to write, not the code's.
  */
 
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
