@@ -11,6 +11,10 @@
  * It sees only the skills named there, found by directory name in
  * `~/.claude/skills/`. They are read-only to it: a skill can carry shell
  * commands, so a character that could write one could run anything.
+ *
+ * Its messages carry the time. Late at night that makes it bring up sleep, and
+ * telling it not to changes nothing; the owner's hours written in the soul as a
+ * plain fact stop it. That is the owner's to write, not the code's.
  */
 
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -25,17 +29,10 @@ const BLANK_SOUL = readFileSync(new URL('./soul-template.md', import.meta.url), 
 /** The one tool of the bridge's own set a persona gets; the rest manage groups and the bridge itself. */
 export const PERSONA_QQ_TOOL = 'qq_ask'
 
-/**
- * How a persona learns the time. Do not put the time on its messages instead:
- * late at night it then brought up sleep in 24 replies of 24, and still did
- * when told not to; without it, in none.
- */
-export const PERSONA_CLOCK = 'clock'
-
 /** Its timers; see timers.ts. */
 const PERSONA_TIMERS = ['timer_loop', 'timer_once', 'timer_list', 'timer_cancel']
 
-const OWN_TOOLS = [PERSONA_QQ_TOOL, PERSONA_CLOCK, ...PERSONA_TIMERS].map(name => `mcp__qq__${name}`)
+const OWN_TOOLS = [PERSONA_QQ_TOOL, ...PERSONA_TIMERS].map(name => `mcp__qq__${name}`)
 
 export const DEFAULT_TOOLS = ['WebSearch', 'WebFetch', 'Read', 'Write', 'Edit', 'Glob', 'Grep', ...OWN_TOOLS]
 

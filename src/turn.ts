@@ -236,8 +236,6 @@ export type TurnInput = MemberLookup & {
   quoted?: { text: string; found: HistoryMessage | null; latestOwn?: boolean }
   speaker: Speaker
   at: number
-  /** Leave the time out of the context. */
-  timeless?: boolean
   /** Group only: the messages before the trigger, oldest first. */
   recent?: HistoryMessage[]
   /** The message itself, mentions still as `<@id>`. */
@@ -330,7 +328,7 @@ export function wrapTurn(input: TurnInput): string {
       ...(source.kind === 'group' && !speaker.isOwner && role === 'op' ? { is_op: true } : {}),
       ...(speaker.isBot ? { is_bot: true } : {}),
     },
-    time: input.timeless ? undefined : fullTime(input.at),
+    time: fullTime(input.at),
     // Quoting the bot's own last message is the cheap way to address it
     // without an @, and that message is already in the agent's context: only
     // a marker rides along, not the text again every turn.

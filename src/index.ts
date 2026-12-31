@@ -24,13 +24,12 @@ import { History } from './history.js'
 import { addLoop, addOnce, cancelTimer, describeTimer, due, listTimers, QuietFilter, settle, stripQuiet, timerReply, wrapFiring } from './timers.js'
 import { digest, type Given, loadGiven, missing, saveGiven } from './given.js'
 import { nativePath } from './paths.js'
-import { buildKit, insideHome, loadPersona, PERSONA_CLOCK, PERSONA_QQ_TOOL, personaHome, personaToolVerdict } from './persona.js'
+import { buildKit, insideHome, loadPersona, PERSONA_QQ_TOOL, personaHome, personaToolVerdict } from './persona.js'
 import { profileSection, readProfile } from './profile.js'
 import { RestartController, restartMessage, type RestartPlan, restartSupervisor } from './restart.js'
 import { advanceFence, openFence, closeFence, type MarkdownFence } from './markdown.js'
 import { rotationDue } from './stream-policy.js'
 import {
-  fullTime,
   attachmentsBlock,
   BOT_ROUND_LIMIT,
   BotRounds,
@@ -1952,7 +1951,7 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
   const { images, listed } = await readAttachments(msg.attachments)
   const said = msg.content
   const speaker: Speaker = { openid: msg.openid, name: msg.name, isOwner: isOwner(msg.openid, access), isBot: false }
-  const wrapped = wrapTurn({ source: { kind: 'private' }, speaker, at: Date.now(), timeless: PERSONA, text: said, attachments: listed })
+  const wrapped = wrapTurn({ source: { kind: 'private' }, speaker, at: Date.now(), text: said, attachments: listed })
   log(`inbound from ${msg.openid.slice(0, 8)}: ${logText(msg.content)}${images.length ? ` (+${images.length} 图)` : ''}`)
   conv.chain = { id: randomId(), depth: 0, origin: { speaker, where: '私聊', text: said } }
   const uuid = enqueue(conv, withCommandLog(conv, wrapped), images)
@@ -3392,9 +3391,6 @@ function openPersonaSession(conv: Conversation, resume: string | null) {
           ...conv.tools,
           tools: [
             ...conv.tools.tools.filter(t => t.name === PERSONA_QQ_TOOL),
-            tool(PERSONA_CLOCK, 'The date and time now.', {}, async () => ({
-              content: [{ type: 'text' as const, text: fullTime(Date.now()) }],
-            })),
             ...timerTools,
           ],
         }),

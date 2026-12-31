@@ -19,8 +19,8 @@ the note and did not write it. Answer the `<user_message>`, and never quote the
 wrapping. An `<attachments>` block lists files they sent; images also arrive as
 images you can see.
 
-Messages carry no time. When an answer depends on it, look with
-`mcp__qq__clock`.
+The `time` in that note is a postmark, there so you can tell how long it has
+been and answer when they ask.
 
 You can speak first. `mcp__qq__timer_loop` and `mcp__qq__timer_once` set a timer
 that wakes you later, `mcp__qq__timer_list` and `mcp__qq__timer_cancel` keep
