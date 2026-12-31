@@ -45,6 +45,8 @@ Codex 的凭据和启动方式见[配置第二个 Codex bot](#配置第二个-co
 - **Claude 的浏览器集成**：会话总是带 `--chrome` 启动，装了 [Claude in Chrome](https://chromewebstore.google.com/detail/claude/fcoeoabgfenejglbffodgkkbkcdhcgfn)
   扩展的话，它能直接操作你本机的 Chrome，沿用里面的登录状态。要求 CC 用 `/login` 登录（API Key 和
   `setup-token` 的长期 token 不行）；没装扩展或 Chrome 没开时，浏览器工具只会报未连接，其余照常
+- **私聊的人设**：状态目录下的 `profile.md` 写你希望它在私聊里怎么说话（语气、品味、角色扮演）。只进私聊会话的
+  系统提示，群聊和终端里的 Claude Code 都不受影响。直接让它改，或自己编辑，下一条消息生效，不用重启
 - **不掉线**：会话 ID 落盘，重启机器后接着上次的上下文聊
 - **自动压缩**：上下文超过 256k（`QQ_AUTO_COMPACT_TOKENS`）的会话空闲 55 分钟（`QQ_AUTO_COMPACT_IDLE_MINUTES`）
   时自动 `/compact` 一次，赶在 1 小时的 prompt 缓存过期之前，压缩按缓存价读上下文，回来接着聊也不用全价重读；
@@ -92,6 +94,7 @@ QQ 网关、消息路由、会话队列、卡片和回复共用。每个进程�
 | `src/codex.ts`    | Codex App Server 的会话、事件、工具和审批        |
 | `src/commands.ts` | 斜杠指令注册表                                  |
 | `src/turn.ts`     | 哪些群消息触发一轮、何时停止回应 bot、消息和会话留言怎么包装给 agent |
+| `src/profile.ts`  | 私聊的人设 `profile.md`                         |
 | `src/history.ts`  | 群消息历史（`node:sqlite`）                     |
 | `src/state.ts`    | 持久状态：会话设置、群记忆、名单、配额（`node:sqlite`） |
 | `src/notify.ts`   | 单向通知入口，不经过主进程                      |

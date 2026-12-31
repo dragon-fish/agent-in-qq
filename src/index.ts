@@ -22,6 +22,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { History } from './history.js'
 import { nativePath } from './paths.js'
+import { profileSection, readProfile } from './profile.js'
 import { RestartController, restartMessage, restartSupervisor } from './restart.js'
 import { advanceFence, openFence, closeFence, type MarkdownFence } from './markdown.js'
 import { rotationDue } from './stream-policy.js'
@@ -165,6 +166,26 @@ function drainContextChange(conv: Conversation): string | null {
   conv.seenContextMtime = now
   log(`[${conv.key}] operator context changed on disk; folding it into the next message`)
   return readOperatorContext()
+}
+
+/**
+ * The private chat's profile, if it is not the one its session was last given;
+ * empty when it was removed. See profile.ts.
+ */
+function drainProfileChange(conv: Conversation): string | null {
+  if (conv.key !== PRIVATE_KEY) return null
+  const now = readProfile()
+  if (now === conv.seenProfile) return null
+  conv.seenProfile = now
+  log(`[${conv.key}] profile changed on disk; folding it into the next message`)
+  return now
+}
+
+/** What a session opened now has appended to its system prompt. */
+function instructionsFor(conv: Conversation): string {
+  if (conv.key !== PRIVATE_KEY) return OPERATOR_CONTEXT
+  conv.promptProfile = conv.seenProfile = readProfile()
+  return `${OPERATOR_CONTEXT}\n\n${profileSection(conv.promptProfile)}`
 }
 
 /**
@@ -676,6 +697,10 @@ class Conversation {
   /** The operator-context mtime this conversation's agent has last been shown. */
   seenContextMtime = OPERATOR_CONTEXT_MTIME
 
+  /** Private chat only: the profile in the running session's system prompt, and the one it was last given. */
+  promptProfile = ''
+  seenProfile = ''
+
   /** See `RestartNotice`. */
   restartNotice: RestartNotice | null
 
@@ -716,6 +741,7 @@ class Conversation {
     this.trusted = saved.trusted ?? false
     this.open = saved.open ?? false
     this.memory = saved.memory ?? []
+    if (!group) this.seenProfile = readProfile()
     // Armed once per process, here, and never again: the Conversation outlives
     // its sessions, so a group parked and resumed later is not told twice.
     this.restartNotice = saved.session_id ? startupNotice : null
@@ -914,9 +940,10 @@ const xmlAttr = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 function withCommandLog(conv: Conversation, text: string): string {
   const relayed = conv.key === PRIVATE_KEY ? drainRelayed() : []
   const context = drainContextChange(conv)
+  const profile = drainProfileChange(conv)
   const restarted = drainRestartNotice(conv)
   const commandLog = conv.commandLog
-  if (!commandLog.length && !relayed.length && !context && !restarted) return text
+  if (!commandLog.length && !relayed.length && !context && profile === null && !restarted) return text
 
   const hhmm = (at: number) =>
     new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
@@ -932,7 +959,15 @@ function withCommandLog(conv: Conversation, text: string): string {
     lines.push(`<system-reminder>\n${context}\n</system-reminder>`)
   }
 
-  // Second: it explains a gap the transcript does not show.
+  if (profile !== null) {
+    lines.push(
+      profile
+        ? `主人的 profile 改过了，以下是当前全文，取代此前的任何版本：\n<profile>\n${profile}\n</profile>`
+        : '主人的 profile 已清空，此前的版本不再有效，恢复平常的说话方式。',
+    )
+  }
+
+  // Next: it explains a gap the transcript does not show.
   if (restarted) {
     const how =
       restarted.signal === 'crash'
@@ -3171,7 +3206,7 @@ function openClaudeSession(conv: Conversation, resume: string | null) {
   return query({
     prompt: conv.queue as AsyncIterable<ClaudeUserMessage>,
     options: {
-      systemPrompt: { type: 'preset', preset: 'claude_code', append: OPERATOR_CONTEXT },
+      systemPrompt: { type: 'preset', preset: 'claude_code', append: instructionsFor(conv) },
       cwd: conv.workdir,
       // 'auto' lets a classifier clear the routine calls and only escalate what
       // it considers risky. 'default' escalates every write and every command,
@@ -3221,7 +3256,7 @@ function openCodexSession(conv: Conversation, resume: string | null) {
   return new CodexSession({
     cwd: conv.workdir,
     resume,
-    instructions: OPERATOR_CONTEXT,
+    instructions: instructionsFor(conv),
     mode: conv.permissionMode,
     model: effectiveModel(conv),
     effort: effectiveEffort(conv),
@@ -3595,6 +3630,8 @@ async function runSession(conv: Conversation): Promise<void> {
       if (m.compact_result !== 'success') conv.compactWaiter?.({ ok: false, error: m.compact_error })
     } else if (m.type === 'system' && m.subtype === 'compact_boundary') {
       conv.seenMemory = null
+      // An edit since the session began was in what was just summarized.
+      conv.seenProfile = conv.promptProfile
       conv.contextTokens = m.compact_metadata?.post_tokens ?? 0
       conv.compactWaiter?.({ ok: true, pre: m.compact_metadata?.pre_tokens, post: m.compact_metadata?.post_tokens })
     } else if (m.type === 'system' && m.subtype === 'background_tasks_changed') {
