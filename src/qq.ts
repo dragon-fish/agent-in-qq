@@ -1177,6 +1177,13 @@ export function buildApprovalKeyboard(requestId: string): Record<string, unknown
   ])
 }
 
+/** On the card that announces a restart the agent scheduled; `restartAt` names which one. */
+export function buildRestartKeyboard(restartAt: number): Record<string, unknown> {
+  return keyboardRows(`restart:${restartAt}`, [
+    [{ label: '✋ 停止重启', visited: '已点停止', style: 0, data: `restart:${restartAt}:stop` }],
+  ])
+}
+
 export type AskLayout = {
   keyboard: Record<string, unknown>
   /**

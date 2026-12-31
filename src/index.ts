@@ -24,7 +24,7 @@ import { History } from './history.js'
 import { digest, type Given, loadGiven, missing, saveGiven } from './given.js'
 import { nativePath } from './paths.js'
 import { profileSection, readProfile } from './profile.js'
-import { RestartController, restartMessage, restartSupervisor } from './restart.js'
+import { RestartController, restartMessage, type RestartPlan, restartSupervisor } from './restart.js'
 import { advanceFence, openFence, closeFence, type MarkdownFence } from './markdown.js'
 import { rotationDue } from './stream-policy.js'
 import {
@@ -60,6 +60,7 @@ import {
   unfriend,
   type Attachment,
   buildApprovalKeyboard,
+  buildRestartKeyboard,
   buildAskKeyboard,
   type AskLayout,
   closeGateway,
@@ -1275,6 +1276,41 @@ const restarts = new RestartController({
   shutdown: () => { void shutdown('/restart') },
 })
 
+/**
+ * Tell the owner the agent is about to restart the bridge, with a button to
+ * stop it. A card that cannot be sent holds nothing up: the agent has said so
+ * in its reply too.
+ */
+async function announceRestart(plan: RestartPlan): Promise<void> {
+  if (plan.alreadyScheduled) return
+  const user = requireUser()
+  const seconds = Math.max(0, Math.ceil((plan.restartAt - Date.now()) / 1000))
+  await sendToQQ(
+    user,
+    `**🔄 Agent 预约了一次重启**\n\n${seconds} 秒后执行，正在运行的群聊任务也会中断。`,
+    lastInboundMsgId.get(user),
+    buildRestartKeyboard(plan.restartAt),
+  ).catch(err => log('restart card failed:', err))
+}
+
+/** The owner pressed stop on a restart card. */
+function stopRestart(restartAt: number): void {
+  const user = requireUser()
+  const stopped = restarts.cancel(restartAt)
+  log(`restart due ${new Date(restartAt).toISOString()}: stop pressed, ${stopped ? 'cancelled' : 'too late'}`)
+  if (stopped) {
+    privateConversation().commandLog.push({
+      name: 'restart',
+      args: '',
+      at: Date.now(),
+      note: '主人点了「停止重启」，你用 qq_restart 预约的重启没有执行，bridge 还是原来的进程，新代码没有加载。' +
+        '主人没说继续之前不要再预约。' + (stopped.remark ? `\n你当时的交接附言（没有写进 wake.md）：\n${stopped.remark}` : ''),
+    })
+  }
+  sendToQQ(user, stopped ? '✋ 已停止，不会重启。' : '来不及了，这次重启已经执行。', lastInboundMsgId.get(user))
+    .catch(err => log('restart stop reply failed:', err))
+}
+
 function qqToolsFor(conv: Conversation) {
   return {
     name: 'qq',
@@ -1295,7 +1331,7 @@ function qqToolsFor(conv: Conversation) {
             const origin = conv.chain.origin
             const ownerPrivate = conv.key === PRIVATE_KEY && !conv.silent() &&
               (!origin || (origin.where === '私聊' && isOwner(origin.speaker.openid)))
-            const plan = await restarts.request(ownerPrivate, delay_seconds ?? 15, remark ?? '')
+            const plan = await restarts.request(ownerPrivate, delay_seconds ?? 15, remark ?? '', announceRestart)
             return { content: [{ type: 'text' as const, text: restartMessage(plan) }] }
           } catch (err) {
             return { content: [{ type: 'text' as const, text: String(err) }], isError: true }
@@ -1800,6 +1836,7 @@ function deliver(from: Conversation, to: string, message: string): { text: strin
 // -------------------------------------------------------------- inbound routing
 
 const APPROVAL_REPLY_RE = /^\s*(y|yes|n|no)\s*$/i
+const RESTART_BUTTON_RE = /^restart:(\d+):stop$/
 const APPROVE_BUTTON_RE = /^approve:([a-km-z]{5}):(allow|deny)$/
 const ASK_BUTTON_RE = /^ask:([a-km-z]{5}):(\d+)$/
 const PAGE_BUTTON_RE = /^ask:([a-km-z]{5}):p(\d+)$/
@@ -2203,6 +2240,13 @@ async function handleButton(click: ButtonClick): Promise<number> {
       return 4
     }
     settleApproval(approval[1], approval[2] === 'allow')
+    return 0
+  }
+
+  const restart = RESTART_BUTTON_RE.exec(data)
+  if (restart) {
+    if (group !== null || !isOwner(openid)) return 4
+    stopRestart(Number(restart[1]))
     return 0
   }
 

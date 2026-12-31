@@ -22,8 +22,12 @@ export function parseRestartArgs(arg: string): { delaySeconds: number; remark: s
 
 export type RestartPlan = { restartAt: number; alreadyScheduled: boolean }
 
+/** `timer` is set once the restart has been announced. */
+type Pending = { restartAt: number; remark: string; timer?: ReturnType<typeof setTimeout> }
+
 export class RestartController {
-  private pending: { restartAt: number } | null = null
+  private pending: Pending | null = null
+  private fired = false
 
   constructor(private readonly deps: {
     supervisor(): Supervisor | null
@@ -43,23 +47,40 @@ export class RestartController {
     }
     validateRestartDelay(delaySeconds)
     if (this.pending) {
-      const plan = { ...this.pending, alreadyScheduled: true }
+      const plan = { restartAt: this.pending.restartAt, alreadyScheduled: true }
       await acknowledge?.(plan)
       return plan
     }
 
     const plan = { restartAt: Date.now() + delaySeconds * 1000, alreadyScheduled: false }
     // Reserve before awaiting the reply so concurrent calls cannot add timers.
-    this.pending = plan
+    const mine: Pending = this.pending = { restartAt: plan.restartAt, remark }
     try {
       await acknowledge?.(plan)
-      if (remark) this.deps.saveRemark(remark)
-      setTimeout(() => this.deps.shutdown(), Math.max(0, plan.restartAt - Date.now()))
-      return plan
     } catch (err) {
-      this.pending = null
+      if (this.pending === mine) this.pending = null
       throw err
     }
+    if (this.pending !== mine) throw new Error('主人停止了这次重启。')
+    mine.timer = setTimeout(() => {
+      this.fired = true
+      // Written only now, so a restart that is stopped leaves no handover behind.
+      try {
+        if (remark) this.deps.saveRemark(remark)
+      } finally {
+        this.deps.shutdown()
+      }
+    }, Math.max(0, plan.restartAt - Date.now()))
+    return plan
+  }
+
+  /** Call off the restart due at `restartAt`, returning its remark; null when it is not pending or already under way. */
+  cancel(restartAt: number): { remark: string } | null {
+    if (this.fired || this.pending?.restartAt !== restartAt) return null
+    const { remark, timer } = this.pending
+    clearTimeout(timer)
+    this.pending = null
+    return { remark }
   }
 }
 
