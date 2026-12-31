@@ -90,6 +90,8 @@ import {
   removeOp,
   LETTERS,
   loadAccess,
+  logPath,
+  logText,
   log,
   MEDIA_LINE_RE,
   PAIRING_TTL_MS,
@@ -922,7 +924,7 @@ function noteToAgent(conv: Conversation, text: string): void {
   const last = conv.commandLog[conv.commandLog.length - 1]
   if (last) last.note = last.note ? `${last.note}\n${text}` : text
   else conv.commandLog.push({ name: 'unknown', args: '', at: Date.now(), note: text })
-  log(`[${conv.key}] command note: ${text}`)
+  log(`[${conv.key}] command note: ${logText(text, 300)}`)
 }
 
 const xmlAttr = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;')
@@ -1188,7 +1190,7 @@ function settleQuestion(id: string, text: string, images: FetchedImage[] = []): 
   clearTimeout(p.timer)
   pendingQuestions.delete(id)
   p.resolve({ text, images })
-  log(`question ${id} -> ${text.slice(0, 60)}${images.length ? ` (+${images.length} 图)` : ''}`)
+  log(`question ${id} -> ${logText(text)}${images.length ? ` (+${images.length} 图)` : ''}`)
   return true
 }
 
@@ -1431,7 +1433,7 @@ function qqToolsFor(conv: Conversation) {
             }, QUESTION_TIMEOUT_MS)
             pendingQuestions.set(id, { resolve, timer, options, render, conversation: conv.key, group, answerers })
           })
-          log(`question ${id} posting: ${question.slice(0, 60)}`)
+          log(`question ${id} posting: ${logText(question)}`)
           try {
             await postQuestion(group, id, options, render)
           } catch (err) {
@@ -1945,7 +1947,7 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
   const said = msg.content
   const speaker: Speaker = { openid: msg.openid, name: msg.name, isOwner: isOwner(msg.openid, access), isBot: false }
   const wrapped = wrapTurn({ source: { kind: 'private' }, speaker, at: Date.now(), timeless: PERSONA, text: said, attachments: listed })
-  log(`inbound from ${msg.openid.slice(0, 8)}: ${msg.content.slice(0, 60)}${images.length ? ` (+${images.length} 图)` : ''}`)
+  log(`inbound from ${msg.openid.slice(0, 8)}: ${logText(msg.content)}${images.length ? ` (+${images.length} 图)` : ''}`)
   conv.chain = { id: randomId(), depth: 0, origin: { speaker, where: '私聊', text: said } }
   const uuid = enqueue(conv, withCommandLog(conv, wrapped), images)
   if (!speaker.isOwner) conv.fromOthers.add(uuid)
@@ -2148,7 +2150,7 @@ async function handleGroupMessage(msg: InboundGroupMessage): Promise<void> {
     attachments: listed,
     memory: conv.drainMemory(),
   })
-  log(`${where}: trigger from ${msg.author.openid.slice(0, 8)}: ${msg.content.slice(0, 60)}`)
+  log(`${where}: trigger from ${msg.author.openid.slice(0, 8)}: ${logText(msg.content)}`)
   conv.chain = { id: randomId(), depth: 0, origin: { speaker, where: `群 ${label}`, text: rendered } }
   supersedeQuestions(conv, msg.author.openid)
   const uuid = enqueue(conv, withCommandLog(conv, wrapped), images)
@@ -2641,7 +2643,7 @@ function summariseResult(name: string, content: unknown): string | null {
 /** A persona sends files from its own home only; its MEDIA lines pass no tool check. */
 function maySend(conv: Conversation, path: string): boolean {
   if (!PERSONA || insideHome(conv.workdir, nativePath(path, conv.workdir))) return true
-  log(`[${conv.key}] refused to send a file outside the persona's home: ${path}`)
+  log(`[${conv.key}] refused to send a file outside the persona's home: ${logPath(path)}`)
   return false
 }
 
@@ -2655,10 +2657,10 @@ async function inlineImage(conv: Conversation, path: string): Promise<string | n
   if (!maySend(conv, path)) return null
   try {
     const line = await uploadInlineImage(nativePath(path, conv.workdir))
-    if (line) log(`inlined image ${path}`)
+    if (line) log(`inlined image ${logPath(path)}`)
     return line
   } catch (err) {
-    log(`inline upload failed for ${path}, sending as attachment:`, err)
+    log(`inline upload failed for ${logPath(path)}, sending as attachment:`, err)
     return null
   }
 }
@@ -2694,11 +2696,11 @@ async function deliverReply(conv: Conversation, text: string): Promise<void> {
     if (!maySend(conv, path)) continue
     try {
       await conv.chat.sendFile(nativePath(path, conv.workdir), asCaption && i === 0 ? remaining : undefined)
-      log(`sent file ${path}`)
+      log(`sent file ${logPath(path)}`)
     } catch (err) {
       // Logged, not reported: the operator asked for a file, not for an
       // explanation of why a line they never wrote did not work.
-      log(`failed to send ${path}:`, err)
+      log(`failed to send ${logPath(path)}:`, err)
     }
   }
 }
@@ -2781,7 +2783,7 @@ class LineStreamer {
   private atLineStart = true
 
   async push(delta: string, channel: Channel = 'prose'): Promise<void> {
-    if (this.finished) log(`streamer #${this.id} push after finish (${channel}): ${JSON.stringify(delta.slice(0, 80))}`)
+    if (this.finished) log(`streamer #${this.id} push after finish (${channel}): ${JSON.stringify(logText(delta, 80))}`)
     if (channel !== this.channel) await this.switchTo(channel)
     if (this.channel === 'prose') {
       this.trackFenceLines(delta)
@@ -3698,9 +3700,9 @@ async function runSession(conv: Conversation): Promise<void> {
           if (!maySend(conv, path)) return
           try {
             await conv.chat.sendFile(nativePath(path, conv.workdir))
-            log(`sent file ${path}`)
+            log(`sent file ${logPath(path)}`)
           } catch (err) {
-            log(`failed to send ${path}:`, err)
+            log(`failed to send ${logPath(path)}:`, err)
           }
         }),
       async text => {

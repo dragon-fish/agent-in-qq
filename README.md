@@ -322,6 +322,7 @@ service/install.sh
 - 要给它更多能力，在 `.env` 里写（逗号分隔，重启生效）：`QQ_PERSONA_EXTRA_TOOLS=Bash` 增加工具，每次调用都要你审批；
   `QQ_PERSONA_SKILLS=some-skill` 按目录名从 `~/.claude/skills/` 点名 skill，只读。
 - 不理会群消息，也没有 `/mode`、`/cwd` 和群管理指令。重启便条只发给你，不告诉角色。
+- 不想让聊天内容进运行日志，在 `.env` 里写 `QQ_PRIVATE_LOGS=1`（重启生效，任何 bot 都能用）：消息和问答只记字数，文件只记类型。
 - 默认用本机的 Claude 登录；在 `.env` 里写 `ANTHROPIC_API_KEY` 则由那个 key 付费。
 
 ## 捎话（附带功能，可装可不装）

@@ -21,7 +21,7 @@ import {
 } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, extname, join, resolve } from 'node:path'
 import { imageSize } from 'image-size'
 import { chunkMarkdown } from './markdown.js'
 import { readStreamSettings } from './stream-policy.js'
@@ -80,6 +80,17 @@ if (!['', '0', '1'].includes(persona)) throw new Error('QQ_PERSONA must be 1 or 
 /** Whether this bot is one character rather than Claude Code; see persona.ts. */
 export const PERSONA = persona === '1'
 if (PERSONA && BACKEND === 'codex') throw new Error('QQ_PERSONA needs the Claude backend')
+
+const privateLogs = process.env.QQ_PRIVATE_LOGS ?? ''
+if (!['', '0', '1'].includes(privateLogs)) throw new Error('QQ_PRIVATE_LOGS must be 1 or 0')
+/** Whether what people say stays out of the logs. */
+const PRIVATE_LOGS = privateLogs === '1'
+
+/** What someone said, for a log line: its beginning, or only its length. Log no message text except through this. */
+export const logText = (text: string, max = 60): string => (PRIVATE_LOGS ? `${text.length} chars` : text.slice(0, max))
+
+/** A file someone sent or was sent, for a log line: its path, or only its extension. */
+export const logPath = (path: string): string => (PRIVATE_LOGS ? `a ${extname(path) || 'plain'} file` : path)
 
 const APP_ID = process.env.QQ_APP_ID
 const CLIENT_SECRET = process.env.QQ_CLIENT_SECRET
@@ -939,7 +950,7 @@ export function createStream(openid: string, replyTo?: string): StreamHandle {
       return nearlyFull
     },
     write(text: string) {
-      if (ended) log(`stream write after end (${streamId?.slice(-8) ?? 'unopened'}, failed=${failed}): ${JSON.stringify(text.slice(0, 80))}`)
+      if (ended) log(`stream write after end (${streamId?.slice(-8) ?? 'unopened'}, failed=${failed}): ${JSON.stringify(logText(text, 80))}`)
       if (!text || failed) return chain
       full += text
       chain = chain.then(() => send(false, text)).catch(err => {
@@ -1710,6 +1721,7 @@ async function deleteOldestMaterial(): Promise<void> {
 const UNHANDLED_FILE = join(STATE_DIR, 'unhandled-events.jsonl')
 
 function recordUnhandledEvent(type: string, d: Record<string, any>): void {
+  if (PRIVATE_LOGS) return log(`unhandled event ${type}`)
   try {
     const clipped = typeof d.content === 'string' ? { ...d, content: d.content.slice(0, 200) } : d
     appendFileSync(UNHANDLED_FILE, `${JSON.stringify({ at: new Date().toISOString(), t: type, d: clipped })}\n`)
