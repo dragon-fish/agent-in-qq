@@ -7,6 +7,8 @@
 #   launchctl kickstart -k gui/$UID/local.claude-in-qq    restart
 #   launchctl bootout gui/$UID/local.claude-in-qq         stop & unload
 #
+# QQ_INSTANCE=<name> installs one more bot, as local.<name>-in-qq.
+#
 # The plist is generated here rather than committed, because a working one has
 # to name this machine: absolute home paths, the PATH of the shell you actually
 # use, and a no_proxy list that may carry internal hostnames. None of that
@@ -17,19 +19,28 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 . "$ROOT/service/instance.sh"
-LABEL="local.$BACKEND-in-qq"
+LABEL="local.$INSTANCE-in-qq"
 DEST="$HOME/Library/LaunchAgents/$LABEL.plist"
 TARGET="gui/$(id -u)"
 LOG_DIR="$STATE_DIR"
-case "$BACKEND" in
-  claude) OTHER_LABEL=local.codex-in-qq ;;
-  codex) OTHER_LABEL=local.claude-in-qq ;;
-esac
-other_dir=$(launchctl print "$TARGET/$OTHER_LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*working directory = //p')
-if [ -d "$other_dir" ] && [ "$(cd "$other_dir" && pwd -P)" = "$ROOT" ]; then
-  echo "Use a separate deployment checkout for $LABEL. $OTHER_LABEL uses this checkout." >&2
-  exit 1
-fi
+
+# Bots share neither a checkout, which a crash rollback of one would move under
+# the others, nor a state directory, which holds the credentials.
+real() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"; }
+for plist in "$HOME"/Library/LaunchAgents/local.*-in-qq.plist; do
+  [ -f "$plist" ] && [ "$plist" != "$DEST" ] || continue
+  other=$(basename "$plist" .plist)
+  other_root=$(plutil -extract WorkingDirectory raw -o - "$plist" 2>/dev/null || true)
+  other_state=$(plutil -extract EnvironmentVariables.QQ_STATE_DIR raw -o - "$plist" 2>/dev/null || true)
+  if [ "$(real "$other_root")" = "$ROOT" ]; then
+    echo "Use a separate deployment checkout for $LABEL. $other uses this checkout." >&2
+    exit 1
+  fi
+  if [ "$(real "$other_state")" = "$(real "$STATE_DIR")" ]; then
+    echo "Use a separate QQ_STATE_DIR for $LABEL. $other uses $STATE_DIR." >&2
+    exit 1
+  fi
+done
 
 # Unload first, so the survivors of the check below are only the hand-started
 # ones. Two bridges hold the same gateway session and fight over it — messages
@@ -107,6 +118,8 @@ cat > "$DEST" <<PLIST
 $PROXY_ENV
         <key>QQ_AGENT_BACKEND</key>
         <string>$BACKEND</string>
+        <key>QQ_INSTANCE</key>
+        <string>$INSTANCE</string>
         <key>QQ_STATE_DIR</key>
         <string>$(xml "$STATE_DIR")</string>
         <key>LANG</key>

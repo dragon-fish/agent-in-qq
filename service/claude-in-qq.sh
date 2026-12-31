@@ -115,5 +115,5 @@ echo $((count + 1)) > "$CRASH_FILE"
 cd "$ROOT"
 # Tells /restart that exiting is safe: launchd's KeepAlive starts the next one.
 export CLAUDE_IN_QQ_SUPERVISOR=launchd
-export QQ_AGENT_BACKEND="$BACKEND" QQ_STATE_DIR="$STATE_DIR"
-exec "$HOME/.bun/bin/bun" run src/index.ts "--qq-agent-backend=$BACKEND"
+export QQ_AGENT_BACKEND="$BACKEND" QQ_INSTANCE="$INSTANCE" QQ_STATE_DIR="$STATE_DIR"
+exec "$HOME/.bun/bin/bun" run src/index.ts "--qq-agent-backend=$BACKEND" "--qq-instance=$INSTANCE"

@@ -292,6 +292,23 @@ chmod 600 "$QQ_STATE_DIR/.env"
 
 第一次私聊 Codex bot 时，用同一个 `QQ_STATE_DIR` 执行本机 `bun run pair <配对码>`。用 `/mode` 选择沙箱模式，`/mode approval` 选择审核方式，`/cwd` 选择工作目录。
 
+## 再加一个 bot（macOS）
+
+同一个后端可以跑多个 bot，例如一个写代码、一个用另一份 `profile.md` 聊天。用 `QQ_INSTANCE` 给新 bot 起名（小写字母、数字、`-`），
+服务名就是 `local.<名字>-in-qq`；不设时用后端名。每个 bot 要有自己的部署 checkout 和 `QQ_STATE_DIR`，安装脚本会拒绝共用。
+
+已经在跑的 bot 先更新到支持 `QQ_INSTANCE` 的版本：旧的启动脚本只按后端认进程，会把新 bot 当成自己，崩溃后不再拉起。
+
+```sh
+export QQ_AGENT_BACKEND=claude QQ_INSTANCE=companion
+export QQ_STATE_DIR="$HOME/.claude/channels/qq-companion"
+mkdir -p -m 700 "$QQ_STATE_DIR"
+bun run onboard        # 扫码配置，或手动填 $QQ_STATE_DIR/.env
+service/install.sh
+```
+
+在 `.env` 里写 `QQ_BRIDGE_CWD=<已存在的绝对路径>` 指定默认工作目录。Claude Code 的记忆按目录存放，两个 bot 用不同目录，记忆就互不相通。
+
 ## 捎话（附带功能，可装可不装）
 
 这一节和主功能无关，不装完全不影响 QQ 遥控。装了之后，任意目录的其他会话（Claude Code、Codex，或者脚本、CI）
