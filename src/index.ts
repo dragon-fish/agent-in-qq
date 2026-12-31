@@ -1276,28 +1276,37 @@ const restarts = new RestartController({
   shutdown: () => { void shutdown('/restart') },
 })
 
+/** The restart each card sent by this process is about. */
+const restartCards = new Map<string, number>()
+
 /**
  * Tell the owner the agent is about to restart the bridge, with a button to
- * stop it. A card that cannot be sent holds nothing up: the agent has said so
- * in its reply too.
+ * stop it. Throws when it cannot be sent, which calls the restart off: one the
+ * owner was not told of is one they cannot stop.
  */
 async function announceRestart(plan: RestartPlan): Promise<void> {
   if (plan.alreadyScheduled) return
   const user = requireUser()
   const seconds = Math.max(0, Math.ceil((plan.restartAt - Date.now()) / 1000))
+  const id = randomId()
+  restartCards.set(id, plan.restartAt)
   await sendToQQ(
     user,
     `**🔄 Agent 预约了一次重启**\n\n${seconds} 秒后执行，正在运行的群聊任务也会中断。`,
     lastInboundMsgId.get(user),
-    buildRestartKeyboard(plan.restartAt),
-  ).catch(err => log('restart card failed:', err))
+    buildRestartKeyboard(id),
+  ).catch(err => {
+    log('restart card failed:', err)
+    throw new Error(`带停止按钮的卡片没有发出去，重启没有执行：${err}`)
+  })
 }
 
-/** The owner pressed stop on a restart card. */
-function stopRestart(restartAt: number): void {
+/** The owner pressed stop on a restart card. One this process did not send is from before a restart. */
+function stopRestart(cardId: string): void {
   const user = requireUser()
-  const stopped = restarts.cancel(restartAt)
-  log(`restart due ${new Date(restartAt).toISOString()}: stop pressed, ${stopped ? 'cancelled' : 'too late'}`)
+  const restartAt = restartCards.get(cardId)
+  const stopped = restartAt === undefined ? null : restarts.cancel(restartAt)
+  log(`restart card ${cardId}: stop pressed, ${stopped ? 'cancelled' : 'too late'}`)
   if (stopped) {
     privateConversation().commandLog.push({
       name: 'restart',
@@ -1836,7 +1845,7 @@ function deliver(from: Conversation, to: string, message: string): { text: strin
 // -------------------------------------------------------------- inbound routing
 
 const APPROVAL_REPLY_RE = /^\s*(y|yes|n|no)\s*$/i
-const RESTART_BUTTON_RE = /^restart:(\d+):stop$/
+const RESTART_BUTTON_RE = /^restart:([a-km-z]{5}):stop$/
 const APPROVE_BUTTON_RE = /^approve:([a-km-z]{5}):(allow|deny)$/
 const ASK_BUTTON_RE = /^ask:([a-km-z]{5}):(\d+)$/
 const PAGE_BUTTON_RE = /^ask:([a-km-z]{5}):p(\d+)$/
@@ -2246,7 +2255,7 @@ async function handleButton(click: ButtonClick): Promise<number> {
   const restart = RESTART_BUTTON_RE.exec(data)
   if (restart) {
     if (group !== null || !isOwner(openid)) return 4
-    stopRestart(Number(restart[1]))
+    stopRestart(restart[1])
     return 0
   }
 

@@ -1142,6 +1142,10 @@ const MAX_ROWS = 5
 
 type ButtonSpec = { label: string; visited: string; style: number; data: string }
 
+/**
+ * `groupId` stays short: QQ refused `restart:` and a 13-digit timestamp with
+ * 400 / 40011021 ("rows.buttons.group_id无效"), and takes `approve:` and five letters.
+ */
 function keyboardRows(groupId: string, rows: ButtonSpec[][]): Record<string, unknown> {
   // A rejected keyboard takes the whole message down with it, so say which
   // layout was wrong here rather than reading 40034029 out of the log later.
@@ -1177,10 +1181,10 @@ export function buildApprovalKeyboard(requestId: string): Record<string, unknown
   ])
 }
 
-/** On the card that announces a restart the agent scheduled; `restartAt` names which one. */
-export function buildRestartKeyboard(restartAt: number): Record<string, unknown> {
-  return keyboardRows(`restart:${restartAt}`, [
-    [{ label: '✋ 停止重启', visited: '已点停止', style: 0, data: `restart:${restartAt}:stop` }],
+/** On the card that announces a restart the agent scheduled. */
+export function buildRestartKeyboard(cardId: string): Record<string, unknown> {
+  return keyboardRows(`restart:${cardId}`, [
+    [{ label: '✋ 停止重启', visited: '已点停止', style: 0, data: `restart:${cardId}:stop` }],
   ])
 }
 
