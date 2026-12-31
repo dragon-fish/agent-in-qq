@@ -14,7 +14,7 @@ import { FINAL, FinalMarkerSplitter, stripFinalMarker } from './final-marker.js'
 import { createSdkMcpServer, listSessions, query, tool, type SDKUserMessage as ClaudeUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { checkCodex, CodexSession, initialCodexApprovalMode, initialCodexMode, listCodexSessions, type CodexApprovalMode } from './codex.js'
 import { z } from 'zod'
-import { AGENT_COMMANDS, buildHead, commandOf, dispatch, panelEntries, type CommandDeps } from './commands.js'
+import { AGENT_COMMANDS, buildHead, commandOf, dispatch, PANEL_SCOPES, panelEntries, type CommandDeps } from './commands.js'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir, uptime } from 'node:os'
@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url'
 import { History } from './history.js'
 import { digest, type Given, loadGiven, missing, saveGiven } from './given.js'
 import { nativePath } from './paths.js'
+import { buildKit, insideHome, loadPersona, PERSONA_QQ_TOOL, personaHome, personaToolVerdict } from './persona.js'
 import { profileSection, readProfile } from './profile.js'
 import { RestartController, restartMessage, type RestartPlan, restartSupervisor } from './restart.js'
 import { advanceFence, openFence, closeFence, type MarkdownFence } from './markdown.js'
@@ -52,6 +53,7 @@ import {
   addNickname,
   addOp,
   BACKEND,
+  PERSONA,
   banUser,
   befriend,
   isBanned,
@@ -143,6 +145,8 @@ const readOperatorContext = () => {
 
 /** What every session this process opens has in its system prompt. */
 const OPERATOR_CONTEXT = readOperatorContext()
+
+const PERSONA_CONTEXT = readFileSync(fileURLToPath(new URL('./persona-context.md', import.meta.url)), 'utf8').trim()
 
 /** What a session opened now starts with. The profile is the private chat's alone; elsewhere it counts as empty. */
 function promptOf(conv: Conversation): Given {
@@ -711,7 +715,7 @@ class Conversation {
     this.chat = chat
     const saved = loadConversationState(key)
     const group = key.startsWith(GROUP_PREFIX) ? key.slice(GROUP_PREFIX.length) : null
-    this.workdir = saved.workdir ?? (group ? groupWorkdir(group) : (process.env.QQ_BRIDGE_CWD ?? homedir()))
+    this.workdir = PERSONA ? personaHome(STATE_DIR) : saved.workdir ?? (group ? groupWorkdir(group) : (process.env.QQ_BRIDGE_CWD ?? homedir()))
     if (group && !saved.workdir) mkdirSync(this.workdir, { recursive: true })
     const mode = saved.permission_mode ?? process.env.QQ_PERMISSION_MODE ?? 'auto'
     // bypassPermissions is the owner's, in private chat: in a group non-owner
@@ -720,11 +724,11 @@ class Conversation {
     // must never be launched with it, whatever its state or the env says.
     this.permissionMode = BACKEND === 'codex'
       ? initialCodexMode(Boolean(group), saved.permission_mode, process.env.QQ_PERMISSION_MODE)
-      : group && mode === 'bypassPermissions' ? 'auto' : mode
+      : PERSONA ? 'default' : group && mode === 'bypassPermissions' ? 'auto' : mode
     this.approvalMode = initialCodexApprovalMode(Boolean(group), saved.approval_mode)
     this.model = saved.model ?? null
     this.effort = saved.effort ?? null
-    this.traceLevel = saved.trace_level ?? (group ? 'off' : 'full')
+    this.traceLevel = saved.trace_level ?? (group || PERSONA ? 'off' : 'full')
     this.name = saved.name ?? null
     this.qqName = saved.qq_name ?? null
     this.trusted = saved.trusted ?? false
@@ -935,6 +939,13 @@ const xmlAttr = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
  * one the operator is reading them in with no record.
  */
 function withCommandLog(conv: Conversation, text: string): string {
+  // Bridge business means nothing to someone playing a part, and pulls them out of it.
+  if (PERSONA) {
+    conv.commandLog.length = 0
+    conv.restartNotice = null
+    drainRelayed()
+    return text
+  }
   const relayed = conv.key === PRIVATE_KEY ? drainRelayed() : []
   const { context, profile } = drainInstructions(conv)
   const restarted = drainRestartNotice(conv)
@@ -1897,6 +1908,22 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
   const deps = commandDeps(conv, { sender: msg.openid, mentions: [] })
   if (await dispatch(msg.content, deps)) return
 
+  // Checked before anything can count as an answer to the persona, and on every
+  // message: the file may break, or come back, while the bot runs.
+  if (PERSONA) {
+    try {
+      loadPersona(STATE_DIR)
+    } catch (err) {
+      log('persona.md cannot be used, message not delivered:', err)
+      await sendToQQ(
+        msg.openid,
+        `⚠️ 人设文件用不了：${err instanceof Error ? err.message : err}。刚才那条消息没有投递，改好后再发一次。`,
+        msg.id,
+      )
+      return
+    }
+  }
+
   // An open approval or question the private conversation raised takes
   // precedence: its agent is blocked on it, so this message is the answer
   // rather than a new instruction. A card a group raised is answered by its
@@ -1937,6 +1964,8 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
   conv.chain = { id: randomId(), depth: 0, origin: { speaker, where: '私聊', text: said } }
   const uuid = enqueue(conv, withCommandLog(conv, wrapped), images)
   if (!speaker.isOwner) conv.fromOthers.add(uuid)
+  // It may have stopped, or never started, while persona.md could not be used.
+  if (PERSONA) ensureServing(conv)
 }
 
 /** How a /compact ended. */
@@ -2303,7 +2332,17 @@ async function handleButton(click: ButtonClick): Promise<number> {
  * conversation may not have been opened in this process yet.
  */
 function effectiveModel(conv: Conversation): string | null {
-  return conv.model ?? readConversation(PRIVATE_KEY).model ?? null
+  return conv.model ?? personaModel() ?? readConversation(PRIVATE_KEY).model ?? null
+}
+
+/** The model persona.md names, or null when it names none, cannot be read, or this is no persona bot. */
+function personaModel(): string | null {
+  if (!PERSONA) return null
+  try {
+    return loadPersona(STATE_DIR).model
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -2319,7 +2358,7 @@ function setConversationModel(conv: Conversation, model: string | null): string 
   const follow = (c: Conversation) =>
     Promise.resolve(c.query?.setModel(effective ?? undefined)).catch((err: unknown) =>
       log(`[${c.key}] failed to switch model:`, err))
-  if (conv.key !== PRIVATE_KEY) {
+  if (conv.key !== PRIVATE_KEY || PERSONA) {
     if (model === null && effective !== null) void follow(conv)
     return effective
   }
@@ -2626,6 +2665,13 @@ function summariseResult(name: string, content: unknown): string | null {
   return shown.join('\n')
 }
 
+/** A persona sends files from its own home only; its MEDIA lines pass no tool check. */
+function maySend(conv: Conversation, path: string): boolean {
+  if (!PERSONA || insideHome(conv.workdir, nativePath(path, conv.workdir))) return true
+  log(`[${conv.key}] refused to send a file outside the persona's home: ${path}`)
+  return false
+}
+
 /**
  * The markdown line that shows the image at `path` in place, or null when it
  * has to go as an attachment instead: not an image the material library
@@ -2633,6 +2679,7 @@ function summariseResult(name: string, content: unknown): string | null {
  * because the file was asked for either way.
  */
 async function inlineImage(conv: Conversation, path: string): Promise<string | null> {
+  if (!maySend(conv, path)) return null
   try {
     const line = await uploadInlineImage(nativePath(path, conv.workdir))
     if (line) log(`inlined image ${path}`)
@@ -2671,6 +2718,7 @@ async function deliverReply(conv: Conversation, text: string): Promise<void> {
   if (remaining && !asCaption) await conv.chat.send(remaining)
 
   for (const [i, path] of paths.entries()) {
+    if (!maySend(conv, path)) continue
     try {
       await conv.chat.sendFile(nativePath(path, conv.workdir), asCaption && i === 0 ? remaining : undefined)
       log(`sent file ${path}`)
@@ -3250,7 +3298,79 @@ function stampedUuids(m: any): string[] {
   return typeof m.user_message_uuid === 'string' ? [m.user_message_uuid] : []
 }
 
+/**
+ * A session for the persona: its own prompt, tools and folder, and
+ * nothing of Claude Code's — no settings, CLAUDE.md, skills or connectors.
+ *
+ * The bridge's notes go into the persona's prompt. Do not pass them as a
+ * `systemPrompt` append: with one, the SDK opens the prompt with "You are
+ * Claude Code".
+ */
+function openPersonaSession(conv: Conversation, resume: string | null) {
+  const persona = loadPersona(STATE_DIR)
+  const home = conv.workdir
+  const kit = buildKit(STATE_DIR, persona)
+  const verdictOn = (tool: string, input: Record<string, unknown>) => personaToolVerdict(home, tool, input, kit?.dirs)
+  const outside = '只能使用你自己文件夹里的文件'
+  return query({
+    prompt: conv.queue as AsyncIterable<ClaudeUserMessage>,
+    options: {
+      cwd: home,
+      settingSources: [],
+      strictMcpConfig: true,
+      ...(kit ? { plugins: [{ type: 'local', path: kit.path }] } : {}),
+      skills: kit?.skills ?? [],
+      // Named here as well as on the agent: with Bash present, Claude Code otherwise drops Glob and Grep.
+      tools: persona.tools.filter(t => !t.startsWith('mcp__')),
+      permissionMode: 'default',
+      model: effectiveModel(conv) ?? undefined,
+      effort: effectiveEffort(conv) ?? undefined,
+      resume: resume ?? undefined,
+      // One fixed key: 'project' memory lives under the home, which is already the persona's own.
+      agent: 'self',
+      agents: {
+        self: {
+          description: persona.description || persona.name,
+          prompt: `${persona.prompt}\n\n${PERSONA_CONTEXT}`,
+          tools: persona.tools,
+          memory: 'project',
+        },
+      },
+      includePartialMessages: true,
+      thinking: { type: 'adaptive', display: 'summarized' },
+      hooks: {
+        // Claude Code lets reads in the home, harmless-looking commands and some
+        // tools through without consulting canUseTool; this sees every call.
+        PreToolUse: [{
+          hooks: [async (input: any) => {
+            const verdict = verdictOn(input.tool_name, input.tool_input ?? {})
+            if (verdict === 'allow') return {}
+            return {
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse' as const,
+                permissionDecision: verdict,
+                permissionDecisionReason: verdict === 'deny' ? outside : '需要对方同意',
+              },
+            }
+          }],
+        }],
+      },
+      canUseTool: async (toolName: string, input: Record<string, unknown>) => {
+        const verdict = verdictOn(toolName, input)
+        if (verdict === 'deny') return { behavior: 'deny' as const, message: outside }
+        return verdict === 'allow' || await askApproval(conv, toolName, input)
+          ? { behavior: 'allow' as const, updatedInput: input }
+          : { behavior: 'deny' as const, message: '对方没有同意这次操作' }
+      },
+      mcpServers: {
+        qq: createSdkMcpServer({ ...conv.tools, tools: conv.tools.tools.filter(t => t.name === PERSONA_QQ_TOOL) }),
+      },
+    } as any,
+  })
+}
+
 function openClaudeSession(conv: Conversation, resume: string | null) {
+  if (PERSONA) return openPersonaSession(conv, resume)
   return query({
     prompt: conv.queue as AsyncIterable<ClaudeUserMessage>,
     options: {
@@ -3594,6 +3714,7 @@ async function runSession(conv: Conversation): Promise<void> {
       path => ownMedia(() => inlineImage(conv, path)),
       path =>
         ownMedia(async () => {
+          if (!maySend(conv, path)) return
           try {
             await conv.chat.sendFile(nativePath(path, conv.workdir))
             log(`sent file ${path}`)
@@ -3992,6 +4113,11 @@ function deliverWakeNote(conv: Conversation): void {
 
   log(`wake note found (${note.length} chars), delivering`)
   const user = requireUser()
+  // A crash rollback writes here too, so the owner gets it whole: the persona is told nothing.
+  if (PERSONA) {
+    void sendToQQ(user, `⏰ 重启便条（没有告诉角色）：\n\n${note}`).catch(err => log('wake notice failed:', err))
+    return
+  }
   const preview = note.length > WAKE_PREVIEW ? `${note.slice(0, WAKE_PREVIEW)}…` : note
   void sendToQQ(user, `⏰ 重启后按唤醒便条自动接续：\n\n${preview}`).catch(err =>
     log('wake notice failed:', err),
@@ -4066,6 +4192,17 @@ async function serve(conv: Conversation): Promise<void> {
   let failures = 0
   let told = false
   while (true) {
+    // Ended rather than retried: failed starts would drop the session id. The
+    // next message that finds the file usable starts it again.
+    if (PERSONA) {
+      try {
+        loadPersona(STATE_DIR)
+      } catch (err) {
+        log(`[${conv.key}] persona.md cannot be used, no session until it can:`, err)
+        conv.startFailed = true
+        return
+      }
+    }
     conv.sessionStarted = false
     try {
       await runSession(conv)
@@ -4369,7 +4506,7 @@ async function main(): Promise<void> {
   }
 
   if (BACKEND === 'codex') await checkCodex()
-  await connectGateway({ onMessage: handleMessage, onGroupMessage: handleGroupMessage, onButton: handleButton })
+  await connectGateway({ onMessage: handleMessage, onGroupMessage: PERSONA ? async () => {} : handleGroupMessage, onButton: handleButton })
   log(`bridge up, backend=${BACKEND}, workdir=${priv.workdir}, mode=${priv.permissionMode}, state=${STATE_DIR}`)
 
   setTimeout(markHealthy, HEALTHY_AFTER_MS).unref()
@@ -4386,12 +4523,13 @@ async function main(): Promise<void> {
   // panel rather than adding one. Deliberately not awaited and never fatal — a
   // bridge that will not start because a cosmetic list failed to update would
   // be a bad trade, and the panel QQ already has stays usable meanwhile.
-  for (const scope of ['c2c', 'group'] as const) {
+  for (const scope of PANEL_SCOPES) {
     void syncCommandPanel(panelEntries(scope), scope)
       .then(id => log(`command panel synced for ${scope} (${id})`))
       .catch(err => log(`command panel sync failed for ${scope}, keeping the existing one:`, err))
   }
 
+  if (PERSONA) return ensureServing(priv)
   serving.add(priv.key)
   await serve(priv)
 }

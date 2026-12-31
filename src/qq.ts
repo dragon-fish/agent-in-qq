@@ -73,6 +73,14 @@ if (BACKEND === 'codex' && (!process.env.QQ_STATE_DIR || statePath(STATE_DIR) ==
   throw new Error('The Codex bot needs its own QQ_STATE_DIR')
 }
 
+// Anything but a clear yes or no stops the start: read as "no", a typo here
+// would turn a persona bot into Claude Code with full permissions.
+const persona = process.env.QQ_PERSONA ?? ''
+if (!['', '0', '1'].includes(persona)) throw new Error('QQ_PERSONA must be 1 or 0')
+/** Whether this bot is one character rather than Claude Code; see persona.ts. */
+export const PERSONA = persona === '1'
+if (PERSONA && BACKEND === 'codex') throw new Error('QQ_PERSONA needs the Claude backend')
+
 const APP_ID = process.env.QQ_APP_ID
 const CLIENT_SECRET = process.env.QQ_CLIENT_SECRET
 const SANDBOX = process.env.QQ_SANDBOX === '1'

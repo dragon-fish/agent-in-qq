@@ -16,6 +16,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { nativePath } from './paths.js'
+import { PERSONA } from './qq.js'
 import { parseRestartArgs, restartMessage, type RestartPlan } from './restart.js'
 
 /** How much meaning the buttons carry on their own; see buildAskKeyboard. */
@@ -175,13 +176,23 @@ export function allCommands(): Command[] {
 const usableIn = (c: Command, where: CommandScope) => !c.scope || c.scope === where
 
 /**
+ * Commands a persona bot does not have. /mode and /cwd would lift the limits on
+ * its tools and its home; the rest are about groups, which it does not serve.
+ */
+const NOT_FOR_PERSONA = new Set(['mode', 'cwd', 'op', 'group', 'nick', 'user'])
+const available = (c: Command) => !PERSONA || !NOT_FOR_PERSONA.has(c.name)
+
+/** The chats that get a command panel. */
+export const PANEL_SCOPES: readonly ('c2c' | 'group')[] = PERSONA ? ['c2c'] : ['c2c', 'group']
+
+/**
  * The command panel for one QQ scope. The group panel lists only what runs in
  * a group; the private one lists everything, group-only commands included,
  * since the owner reads it to learn what exists.
  */
 export function panelEntries(scope: 'c2c' | 'group'): { name: string; desc: string }[] {
   return allCommands()
-    .filter(c => scope === 'c2c' || usableIn(c, 'group'))
+    .filter(c => available(c) && (scope === 'c2c' || usableIn(c, 'group')))
     .map(c => ({ name: `/${c.name}`, desc: c.summary }))
 }
 
@@ -393,7 +404,7 @@ register(
       const name = arg.trim().replace(/^\//, '').toLowerCase()
       if (name) {
         const c = registry.get(name) ?? aliasMap.get(name)
-        if (!c) {
+        if (!c || !available(c)) {
           await deps.reply(`没有 \`/${name}\` 这个指令，\`/help\` 看全部。`)
           return
         }
@@ -407,10 +418,10 @@ register(
       // a phone. `/help <指令>` has the rest.
       const lines = ['**可用指令**（`/help <指令>` 看用法）']
       for (const c of registry.values()) {
-        if (!usableIn(c, deps.where())) continue
+        if (!available(c) || !usableIn(c, deps.where())) continue
         lines.push(`- \`/${c.name}\` ${c.summary}`)
       }
-      lines.push('', `其余消息都直接发给 ${deps.backend === 'codex' ? 'Codex' : 'Claude Code'}。`)
+      lines.push('', `其余消息都直接发给${PERSONA ? '角色' : deps.backend === 'codex' ? ' Codex' : ' Claude Code'}。`)
       await deps.reply(lines.join('\n'))
     },
   },
@@ -553,7 +564,7 @@ register(
         try {
           await q.setModel(undefined)
           const inherited = deps.setModel(null)
-          await deps.reply(inherited ? `已恢复默认，跟随私聊的 \`${inherited}\`` : '已恢复默认模型')
+          await deps.reply(inherited ? `已恢复默认，${PERSONA ? '用人设里写的' : '跟随私聊的'} \`${inherited}\`` : '已恢复默认模型')
         } catch (err) {
           await deps.reply(`恢复失败：${err}`)
         }
@@ -1274,6 +1285,10 @@ export async function dispatch(text: string, deps: CommandDeps): Promise<boolean
   if (!cmd) return false
 
   const arg = (m[2] ?? '').trim()
+  if (!available(cmd)) {
+    await deps.reply(`人格模式不支持 \`/${cmd.name}\`。`)
+    return true
+  }
   if (!usableIn(cmd, deps.where())) {
     await deps.reply(
       cmd.scope === 'private' ? `\`/${cmd.name}\` 只能在私聊里用。` : `\`/${cmd.name}\` 只能在群里用。`,

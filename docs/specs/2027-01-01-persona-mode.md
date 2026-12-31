@@ -15,8 +15,10 @@
    原因：沿用 Claude Code agent 文件的格式，容易搬运。
 3. 系统提示词由人设加一份简短的 QQ 聊天说明组成，放进 SDK 的 `agent` 定义，不用 `systemPrompt` 的 `append`。不附加 operator context 和 `profile.md`。
    原因：用了 `append`，SDK 会在开头写上“You are Claude Code”。
+   聊天说明里写明：自我介绍时不提 Claude Agent SDK，被认真问到是不是 AI 时如实回答。
+   原因：SDK 仍会写一句自己的身份，角色会顺口说出来。
 4. 不加载 settings、`CLAUDE.md`、claude.ai 连接器和未点名的 skills，不启动 Chrome 集成。指令记录、重启、捎话这类提醒不写进对话。
-   原因：它们会把角色拉出戏。
+   原因：它们会把角色拉出戏。重启便条（含崩溃回滚的说明）改为全文发给主人。
    已知限制：SDK 仍会附带主人邮箱等环境信息。
 5. 角色住在 `<状态目录>/home/`，这是工作目录，记忆也在其中。文件工具在目录内免审批，目录外直接拒绝；`MEDIA:` 只能发目录内的文件。`persona.md` 在目录外，角色不能改自己的人设。
 6. 默认工具：`WebSearch`、`WebFetch`、`Read`、`Write`、`Edit`、`Glob`、`Grep`、`mcp__qq__qq_ask`，都不弹审批。`extra-tools` 在此之上增加，`tools` 整份替换；默认清单以外的工具每次调用都走审批。桥的其他 QQ 工具不注册。

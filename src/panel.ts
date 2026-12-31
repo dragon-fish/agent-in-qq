@@ -12,7 +12,7 @@
  *   bun run panel delete <panel_id>
  */
 
-import { panelEntries } from './commands.js'
+import { PANEL_SCOPES, panelEntries } from './commands.js'
 import { deleteCommandPanel, HAS_CREDENTIALS, listCommandPanels, syncCommandPanel } from './qq.js'
 
 if (!HAS_CREDENTIALS) {
@@ -41,7 +41,7 @@ if (cmd === 'delete') {
   process.exit(0)
 }
 
-for (const scope of ['c2c', 'group'] as const) {
+for (const scope of PANEL_SCOPES) {
   const entries = panelEntries(scope)
   const panelId = await syncCommandPanel(entries, scope)
   console.log(`已同步 ${entries.length} 条指令 → ${scope} ${panelId}`)

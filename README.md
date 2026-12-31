@@ -94,6 +94,7 @@ QQ 网关、消息路由、会话队列、卡片和回复共用。每个进程�
 | `src/codex.ts`    | Codex App Server 的会话、事件、工具和审批        |
 | `src/commands.ts` | 斜杠指令注册表                                  |
 | `src/turn.ts`     | 哪些群消息触发一轮、何时停止回应 bot、消息和会话留言怎么包装给 agent |
+| `src/persona.ts`  | 人格模式：`persona.md` 的解析、目录和工具限制   |
 | `src/profile.ts`  | 私聊的人设 `profile.md`                         |
 | `src/history.ts`  | 群消息历史（`node:sqlite`）                     |
 | `src/state.ts`    | 持久状态：会话设置、群记忆、名单、配额（`node:sqlite`） |
@@ -308,6 +309,27 @@ service/install.sh
 ```
 
 在 `.env` 里写 `QQ_BRIDGE_CWD=<已存在的绝对路径>` 指定默认工作目录。Claude Code 的记忆按目录存放，两个 bot 用不同目录，记忆就互不相通。
+
+### 人格模式
+
+让一个 bot 整个就是一个角色，只陪主人私聊，不带 Claude Code 的提示词、`CLAUDE.md`、skills 和连接器。建议单独开一个实例：
+在它的 `.env` 里写 `QQ_PERSONA=1`，再把人设写进 `<状态目录>/persona.md`：
+
+```markdown
+---
+name: 尼可
+model: sonnet            # 可省略
+skills: some-skill       # 可省略，按目录名从 ~/.claude/skills/ 点名，只读
+extra-tools: Bash        # 可省略，每次调用都要你审批
+---
+你是尼可，在一家旧书店做店员……
+```
+
+- 角色能联网、发图、用按钮提问，并读写 `<状态目录>/home/`，记忆也存在那里；这个目录以外的文件读不到也发不出。
+  要换掉整份默认工具清单，写 `tools`。
+- 改了 `persona.md` 后发 `/clear` 生效。文件缺失或写坏时，它会回复原因，不会变回 Claude Code。
+- 不理会群消息，也没有 `/mode`、`/cwd` 和群管理指令。重启便条只发给你，不告诉角色。
+- 默认用本机的 Claude 登录；在 `.env` 里写 `ANTHROPIC_API_KEY` 则由那个 key 付费。
 
 ## 捎话（附带功能，可装可不装）
 
