@@ -21,6 +21,7 @@ import { homedir, uptime } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { History } from './history.js'
+import { digest, type Given, loadGiven, missing, saveGiven } from './given.js'
 import { nativePath } from './paths.js'
 import { profileSection, readProfile } from './profile.js'
 import { RestartController, restartMessage, restartSupervisor } from './restart.js'
@@ -138,54 +139,42 @@ const readOperatorContext = () => {
   const instructions = readFileSync(CONTEXT_FILE, 'utf8').trim()
   return BACKEND === 'codex' ? instructions.replaceAll('mcp__qq__', '') : instructions
 }
-const contextMtime = () => statSync(CONTEXT_FILE).mtimeMs
 
+/** What every session this process opens has in its system prompt. */
 const OPERATOR_CONTEXT = readOperatorContext()
 
-/**
- * The mtime `OPERATOR_CONTEXT` was read at, which is what every session this
- * process starts has in its system prompt. Each conversation tracks its own
- * catch-up from here, since each one's agent has to be told separately.
- *
- * Deliberately not persisted: a restart re-reads the file, so a fresh process
- * is never behind and has nothing to catch up on.
- */
-const OPERATOR_CONTEXT_MTIME = contextMtime()
+/** What a session opened now starts with. The profile is the private chat's alone; elsewhere it counts as empty. */
+function promptOf(conv: Conversation): Given {
+  return { session: null, context: digest(OPERATOR_CONTEXT), profile: digest(conv.promptProfile) }
+}
 
 /**
- * The operator context as it stands now, if it changed under the
- * conversation's running session.
+ * The operator context and the profile as they stand now, each if this
+ * conversation's session has not been given that version; null otherwise. An
+ * empty profile was removed.
  *
  * Returns the whole text rather than a diff. A diff would have to be applied
  * against a prompt the agent cannot re-read, and edits are rare enough that
  * paying for the full text once beats the ambiguity.
  */
-function drainContextChange(conv: Conversation): string | null {
-  const now = contextMtime()
-  if (now === conv.seenContextMtime) return null
-  conv.seenContextMtime = now
-  log(`[${conv.key}] operator context changed on disk; folding it into the next message`)
-  return readOperatorContext()
+function drainInstructions(conv: Conversation): { context: string | null; profile: string | null } {
+  const session = conv.sessionId()
+  const context = readOperatorContext()
+  const profile = conv.key === PRIVATE_KEY ? readProfile() : ''
+  const now: Given = { session, context: digest(context), profile: digest(profile) }
+  const lacks = missing(session, conv.given, promptOf(conv), now)
+  conv.setGiven(now)
+  for (const part of ['context', 'profile'] as const) {
+    if (lacks[part]) log(`[${conv.key}] the session has not been given this ${part}; folding it into the next message`)
+  }
+  return { context: lacks.context ? context : null, profile: lacks.profile ? profile : null }
 }
 
-/**
- * The private chat's profile, if it is not the one its session was last given;
- * empty when it was removed. See profile.ts.
- */
-function drainProfileChange(conv: Conversation): string | null {
-  if (conv.key !== PRIVATE_KEY) return null
-  const now = readProfile()
-  if (now === conv.seenProfile) return null
-  conv.seenProfile = now
-  log(`[${conv.key}] profile changed on disk; folding it into the next message`)
-  return now
-}
-
-/** What a session opened now has appended to its system prompt. */
-function instructionsFor(conv: Conversation): string {
-  if (conv.key !== PRIVATE_KEY) return OPERATOR_CONTEXT
-  conv.promptProfile = conv.seenProfile = readProfile()
-  return `${OPERATOR_CONTEXT}\n\n${profileSection(conv.promptProfile)}`
+/** What a session opened now has appended to its system prompt; a resumed one takes it up when it is compacted. */
+function instructionsFor(conv: Conversation, resume: string | null): string {
+  if (conv.key === PRIVATE_KEY) conv.promptProfile = readProfile()
+  if (!resume) conv.setGiven(promptOf(conv))
+  return conv.key === PRIVATE_KEY ? `${OPERATOR_CONTEXT}\n\n${profileSection(conv.promptProfile)}` : OPERATOR_CONTEXT
 }
 
 /**
@@ -694,12 +683,11 @@ class Conversation {
   /** Slash commands run here since the agent last heard from the operator. */
   readonly commandLog: CommandRecord[] = []
 
-  /** The operator-context mtime this conversation's agent has last been shown. */
-  seenContextMtime = OPERATOR_CONTEXT_MTIME
+  /** What the last session was given; see given.ts. */
+  given: Given | null
 
-  /** Private chat only: the profile in the running session's system prompt, and the one it was last given. */
+  /** Private chat only: the profile in the system prompt the session was opened with. */
   promptProfile = ''
-  seenProfile = ''
 
   /** See `RestartNotice`. */
   restartNotice: RestartNotice | null
@@ -741,7 +729,8 @@ class Conversation {
     this.trusted = saved.trusted ?? false
     this.open = saved.open ?? false
     this.memory = saved.memory ?? []
-    if (!group) this.seenProfile = readProfile()
+    this.given = loadGiven(this.key)
+    if (!group) this.promptProfile = readProfile()
     // Armed once per process, here, and never again: the Conversation outlives
     // its sessions, so a group parked and resumed later is not told twice.
     this.restartNotice = saved.session_id ? startupNotice : null
@@ -804,6 +793,13 @@ class Conversation {
     // leaving it pending would greet the next session with it.
     if (id !== this.sessionId()) this.compactNote = null
     patchConversationState(this.key, { session_id: id })
+  }
+
+  setGiven(given: Given): void {
+    if (this.given && JSON.stringify(given) === JSON.stringify(this.given)) return
+    this.given = given
+    // Of a session with no id yet there is nothing to resume.
+    if (given.session) saveGiven(this.key, given)
   }
 
   setWorkdir(path: string): void {
@@ -939,8 +935,7 @@ const xmlAttr = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
  */
 function withCommandLog(conv: Conversation, text: string): string {
   const relayed = conv.key === PRIVATE_KEY ? drainRelayed() : []
-  const context = drainContextChange(conv)
-  const profile = drainProfileChange(conv)
+  const { context, profile } = drainInstructions(conv)
   const restarted = drainRestartNotice(conv)
   const commandLog = conv.commandLog
   if (!commandLog.length && !relayed.length && !context && profile === null && !restarted) return text
@@ -953,8 +948,8 @@ function withCommandLog(conv: Conversation, text: string): string {
   // First: it is the rules the rest of the turn is read under.
   if (context) {
     lines.push(
-      '你的 operator context 在上一轮之后被改过了。以下是当前全文，取代此前的任何版本' +
-        '——包括系统提示词里的那一份，那是本 session 开始时的快照：',
+      '以下是你的 operator context 当前全文，你手上的可能是旧版。它取代此前的任何版本' +
+        '——包括系统提示词里的那一份，那是本 session 开始或上次压缩时的快照：',
     )
     lines.push(`<system-reminder>\n${context}\n</system-reminder>`)
   }
@@ -962,7 +957,7 @@ function withCommandLog(conv: Conversation, text: string): string {
   if (profile !== null) {
     lines.push(
       profile
-        ? `主人的 profile 改过了，以下是当前全文，取代此前的任何版本：\n<profile>\n${profile}\n</profile>`
+        ? `以下是主人的 profile 当前全文，取代此前的任何版本：\n<system-reminder>\n${profileSection(profile)}\n</system-reminder>`
         : '主人的 profile 已清空，此前的版本不再有效，恢复平常的说话方式。',
     )
   }
@@ -3206,7 +3201,7 @@ function openClaudeSession(conv: Conversation, resume: string | null) {
   return query({
     prompt: conv.queue as AsyncIterable<ClaudeUserMessage>,
     options: {
-      systemPrompt: { type: 'preset', preset: 'claude_code', append: instructionsFor(conv) },
+      systemPrompt: { type: 'preset', preset: 'claude_code', append: instructionsFor(conv, resume) },
       cwd: conv.workdir,
       // 'auto' lets a classifier clear the routine calls and only escalate what
       // it considers risky. 'default' escalates every write and every command,
@@ -3256,7 +3251,7 @@ function openCodexSession(conv: Conversation, resume: string | null) {
   return new CodexSession({
     cwd: conv.workdir,
     resume,
-    instructions: instructionsFor(conv),
+    instructions: instructionsFor(conv, resume),
     mode: conv.permissionMode,
     model: effectiveModel(conv),
     effort: effectiveEffort(conv),
@@ -3624,14 +3619,18 @@ async function runSession(conv: Conversation): Promise<void> {
       conv.sessionStarted = true
       // Persist immediately: a crash before the first reply should still leave
       // a resumable session behind.
-      if (m.session_id && !conv.restartReason) conv.setSessionId(m.session_id)
+      if (m.session_id && !conv.restartReason) {
+        conv.setSessionId(m.session_id)
+        if (conv.given?.session === null) conv.setGiven({ ...conv.given, session: m.session_id })
+      }
     } else if (m.type === 'system' && m.subtype === 'status' && m.compact_result) {
       log(`[${conv.key}] compact ${m.compact_result}${m.compact_error ? `: ${m.compact_error}` : ''}`)
       if (m.compact_result !== 'success') conv.compactWaiter?.({ ok: false, error: m.compact_error })
     } else if (m.type === 'system' && m.subtype === 'compact_boundary') {
       conv.seenMemory = null
-      // An edit since the session began was in what was just summarized.
-      conv.seenProfile = conv.promptProfile
+      // Compacted, it takes up the prompt it was opened with. What it was
+      // told since is in what was just summarized.
+      conv.setGiven({ ...promptOf(conv), session: conv.sessionId() })
       conv.contextTokens = m.compact_metadata?.post_tokens ?? 0
       conv.compactWaiter?.({ ok: true, pre: m.compact_metadata?.pre_tokens, post: m.compact_metadata?.post_tokens })
     } else if (m.type === 'system' && m.subtype === 'background_tasks_changed') {
