@@ -564,7 +564,7 @@ register(
         try {
           await q.setModel(undefined)
           const inherited = deps.setModel(null)
-          await deps.reply(inherited ? `已恢复默认，${PERSONA ? '用人设里写的' : '跟随私聊的'} \`${inherited}\`` : '已恢复默认模型')
+          await deps.reply(inherited ? `已恢复默认，跟随私聊的 \`${inherited}\`` : '已恢复默认模型')
         } catch (err) {
           await deps.reply(`恢复失败：${err}`)
         }

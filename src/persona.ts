@@ -2,12 +2,13 @@
  * Persona mode (QQ_PERSONA=1): the whole bot is one character, in the owner's
  * private chat only.
  *
- * The character is `<state dir>/persona.md`, in the format of a Claude Code
- * agent file. Its home is `<state dir>/home/`: its working directory, the only
- * place its file tools and MEDIA lines reach, and where its memory is kept.
- * Keep persona.md out of the home, or the character could rewrite itself.
+ * The character is `soul.md` in its home, `<state dir>/home/`: its working
+ * directory, the only place its file tools and MEDIA lines reach, and where
+ * its memory is kept. The soul is the character's own to write. What it may
+ * use is not: keep tools and skills in the bot's `.env`, or it could grant
+ * itself more.
  *
- * It sees only the skills its file names, found by directory name in
+ * It sees only the skills named there, found by directory name in
  * `~/.claude/skills/`. They are read-only to it: a skill can carry shell
  * commands, so a character that could write one could run anything.
  */
@@ -15,57 +16,48 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
-import { parse } from 'yaml'
 
-export type Persona = {
-  name: string
-  description: string
-  tools: string[]
-  skills: string[]
-  model: string | null
-  prompt: string
-}
+export type Persona = { soul: string; tools: string[]; skills: string[] }
 
-/** The one bridge tool a persona gets; the rest manage groups and the bridge itself. */
+/** What a character starts from: finding out who it is comes first. Adapted from OpenClaw's SOUL.md and BOOTSTRAP.md. */
+const BLANK_SOUL = readFileSync(new URL('./soul-template.md', import.meta.url), 'utf8').trim()
+
+/** The one tool of the bridge's own set a persona gets; the rest manage groups and the bridge itself. */
 export const PERSONA_QQ_TOOL = 'qq_ask'
 
-export const DEFAULT_TOOLS = ['WebSearch', 'WebFetch', 'Read', 'Write', 'Edit', 'Glob', 'Grep', `mcp__qq__${PERSONA_QQ_TOOL}`]
+/**
+ * How a persona learns the time. Do not put the time on its messages instead:
+ * late at night it then brought up sleep in 24 replies of 24, and still did
+ * when told not to; without it, in none.
+ */
+export const PERSONA_CLOCK = 'clock'
+
+const OWN_TOOLS = [PERSONA_QQ_TOOL, PERSONA_CLOCK].map(name => `mcp__qq__${name}`)
+
+export const DEFAULT_TOOLS = ['WebSearch', 'WebFetch', 'Read', 'Write', 'Edit', 'Glob', 'Grep', ...OWN_TOOLS]
 
 const SKILL_RE = /^[\p{L}\p{N}_-]+$/u
 
-export function parsePersona(source: string): Persona {
-  const m = /^---\r?\n(?:([\s\S]*?)\r?\n)?---(?:\r?\n|$)([\s\S]*)$/.exec(source.replace(/^\uFEFF/, ''))
-  if (!m) throw new Error('缺少开头的 frontmatter')
-  const meta = (parse(m[1] ?? '') ?? {}) as Record<string, unknown>
-  const prompt = m[2].trim()
-  if (!prompt) throw new Error('正文是空的，没有人设')
-  const text = (v: unknown) => (v === undefined || v === null ? '' : String(v).trim())
-  const list = (v: unknown) => (Array.isArray(v) ? v.map(text) : text(v).split(',').map(t => t.trim())).filter(Boolean)
-  const skills = list(meta.skills)
-  for (const skill of skills) if (!SKILL_RE.test(skill)) throw new Error(`skill 名 ${skill} 只能用文字、数字、- 和 _`)
-  const tools = [
-    ...('tools' in meta ? list(meta.tools) : DEFAULT_TOOLS),
-    ...list(meta['extra-tools']),
-    ...(skills.length ? ['Skill'] : []),
-  ]
-  const model = text(meta.model)
-  return {
-    name: text(meta.name) || 'persona',
-    description: text(meta.description).split('\n')[0],
-    tools: [...new Set(tools)],
-    skills,
-    model: model && model !== 'inherit' ? model : null,
-    prompt,
-  }
+/** The soul as it stands. One missing or empty starts over blank. */
+function readSoul(home: string): string {
+  const path = join(home, 'soul.md')
+  const soul = existsSync(path) ? readFileSync(path, 'utf8').trim() : ''
+  if (soul) return soul
+  writeFileSync(path, `${BLANK_SOUL}\n`)
+  return BLANK_SOUL
 }
 
-/** The persona as its file stands. Throws, saying why, when the file or a skill it names cannot be used. */
-export function loadPersona(stateDir: string): Persona {
-  const path = join(stateDir, 'persona.md')
-  if (!existsSync(path)) throw new Error(`找不到 ${path}`)
-  const persona = parsePersona(readFileSync(path, 'utf8'))
-  persona.skills.forEach(skillDir)
-  return persona
+/** What the bot's `.env` lets the character use. */
+export function personaGrants(env: Record<string, string | undefined>): Pick<Persona, 'tools' | 'skills'> {
+  const list = (v = '') => v.split(',').map(t => t.trim()).filter(Boolean)
+  const skills = list(env.QQ_PERSONA_SKILLS)
+  for (const skill of skills) if (!SKILL_RE.test(skill)) throw new Error(`QQ_PERSONA_SKILLS: bad skill name ${skill}`)
+  const tools = [...DEFAULT_TOOLS, ...list(env.QQ_PERSONA_EXTRA_TOOLS), ...(skills.length ? ['Skill'] : [])]
+  return { tools: [...new Set(tools)], skills }
+}
+
+export function loadPersona(home: string): Persona {
+  return { soul: readSoul(home), ...personaGrants(process.env) }
 }
 
 /** Where a skill the persona names really is, symlinks followed. */
@@ -131,7 +123,7 @@ export function personaToolVerdict(
   input: Record<string, unknown>,
   readable: string[] = [],
 ): 'allow' | 'deny' | 'ask' {
-  if (tool === 'Skill' || tool === 'WebSearch' || tool === 'WebFetch' || tool === `mcp__qq__${PERSONA_QQ_TOOL}`) return 'allow'
+  if (tool === 'Skill' || tool === 'WebSearch' || tool === 'WebFetch' || OWN_TOOLS.includes(tool)) return 'allow'
   const field = FILE_TOOLS[tool]
   if (!field) return 'ask'
   const path = typeof input[field] === 'string' ? (input[field] as string) : '.'

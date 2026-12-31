@@ -94,7 +94,7 @@ QQ 网关、消息路由、会话队列、卡片和回复共用。每个进程�
 | `src/codex.ts`    | Codex App Server 的会话、事件、工具和审批        |
 | `src/commands.ts` | 斜杠指令注册表                                  |
 | `src/turn.ts`     | 哪些群消息触发一轮、何时停止回应 bot、消息和会话留言怎么包装给 agent |
-| `src/persona.ts`  | 人格模式：`persona.md` 的解析、目录和工具限制   |
+| `src/persona.ts`  | 人格模式：`soul.md`、目录和工具限制   |
 | `src/profile.ts`  | 私聊的人设 `profile.md`                         |
 | `src/history.ts`  | 群消息历史（`node:sqlite`）                     |
 | `src/state.ts`    | 持久状态：会话设置、群记忆、名单、配额（`node:sqlite`） |
@@ -312,22 +312,15 @@ service/install.sh
 
 ### 人格模式
 
-让一个 bot 整个就是一个角色，只陪主人私聊，不带 Claude Code 的提示词、`CLAUDE.md`、skills 和连接器。建议单独开一个实例：
-在它的 `.env` 里写 `QQ_PERSONA=1`，再把人设写进 `<状态目录>/persona.md`：
+让一个 bot 整个就是一个角色，只陪主人私聊，不带 Claude Code 的提示词、`CLAUDE.md`、skills 和连接器。建议单独开一个实例，
+在它的 `.env` 里写 `QQ_PERSONA=1`。
 
-```markdown
----
-name: 尼可
-model: sonnet            # 可省略
-skills: some-skill       # 可省略，按目录名从 ~/.claude/skills/ 点名，只读
-extra-tools: Bash        # 可省略，每次调用都要你审批
----
-你是尼可，在一家旧书店做店员……
-```
+角色的人格写在 `<状态目录>/home/soul.md`。第一次启动时它是空白的，角色会先和你聊，聊出自己是谁，再自己写进去。
+你也可以直接编辑这个文件，发 `/clear` 后生效；删掉就从空白重新开始。
 
 - 角色能联网、发图、用按钮提问，并读写 `<状态目录>/home/`，记忆也存在那里；这个目录以外的文件读不到也发不出。
-  要换掉整份默认工具清单，写 `tools`。
-- 改了 `persona.md` 后发 `/clear` 生效。文件缺失或写坏时，它会回复原因，不会变回 Claude Code。
+- 要给它更多能力，在 `.env` 里写（逗号分隔，重启生效）：`QQ_PERSONA_EXTRA_TOOLS=Bash` 增加工具，每次调用都要你审批；
+  `QQ_PERSONA_SKILLS=some-skill` 按目录名从 `~/.claude/skills/` 点名 skill，只读。
 - 不理会群消息，也没有 `/mode`、`/cwd` 和群管理指令。重启便条只发给你，不告诉角色。
 - 默认用本机的 Claude 登录；在 `.env` 里写 `ANTHROPIC_API_KEY` 则由那个 key 付费。
 

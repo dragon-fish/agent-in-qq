@@ -1,23 +1,28 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DEFAULT_TOOLS, parsePersona, personaToolVerdict } from './persona.js'
+import { DEFAULT_TOOLS, loadPersona, personaGrants, personaToolVerdict } from './persona.js'
 
-test('a persona file parses as Claude Code writes an agent, with defaults for what it leaves out', () => {
-  const p = parsePersona('---\nname: Nico\ndescription: |\n  聊天\n  第二行\ntools: Read, WebSearch\nmodel: inherit\n---\n\n你是 Nico。\n')
-  assert.deepEqual(p, { name: 'Nico', description: '聊天', tools: ['Read', 'WebSearch'], skills: [], model: null, prompt: '你是 Nico。' })
-  assert.deepEqual(parsePersona('---\n---\n人设').tools, DEFAULT_TOOLS)
-  const more = parsePersona('---\nskills: comfort\nextra-tools: Bash, Read\n---\n人设')
-  assert.deepEqual(more.tools, [...DEFAULT_TOOLS, 'Bash', 'Skill'])
-  assert.deepEqual(more.skills, ['comfort'])
+test('.env adds tools and skills to the usual ones, and a skill name cannot be a path', () => {
+  assert.deepEqual(personaGrants({}), { tools: DEFAULT_TOOLS, skills: [] })
+  assert.deepEqual(personaGrants({ QQ_PERSONA_EXTRA_TOOLS: 'Bash, Read', QQ_PERSONA_SKILLS: 'comfort' }), {
+    tools: [...DEFAULT_TOOLS, 'Bash', 'Skill'],
+    skills: ['comfort'],
+  })
+  assert.throws(() => personaGrants({ QQ_PERSONA_SKILLS: '../evil' }))
 })
 
-test('a persona file that cannot be used is refused', () => {
-  assert.throws(() => parsePersona('---\nskills: ../evil\n---\n人设'))
-  assert.throws(() => parsePersona('没有 frontmatter'))
-  assert.throws(() => parsePersona('---\nname: x\n---\n'))
+test('a soul is kept as written, and one missing or empty starts over blank', () => {
+  const home = mkdtempSync(join(tmpdir(), 'persona-'))
+  const path = join(home, 'soul.md')
+  const blank = loadPersona(home).soul
+  assert.equal(readFileSync(path, 'utf8').trim(), blank)
+  writeFileSync(path, '我是尼可。\n')
+  assert.equal(loadPersona(home).soul, '我是尼可。')
+  writeFileSync(path, ' \n')
+  assert.equal(loadPersona(home).soul, blank)
 })
 
 test('file tools stay in the home, by any route out of it', () => {
@@ -30,8 +35,8 @@ test('file tools stay in the home, by any route out of it', () => {
   assert.equal(read(join(home, 'new/dir/a.md')), 'allow')
   assert.equal(read('a.md'), 'allow')
   assert.equal(read(join(base, 'home-other/a.md')), 'deny')
-  assert.equal(read(join(home, '../persona.md')), 'deny')
-  assert.equal(read(join(home, 'link/persona.md')), 'deny')
+  assert.equal(read(join(home, '../.env')), 'deny')
+  assert.equal(read(join(home, 'link/.env')), 'deny')
   assert.equal(read('~/x'), 'deny')
   const glob = (input: Record<string, unknown>) => personaToolVerdict(home, 'Glob', input)
   assert.equal(glob({ pattern: '**/*.png' }), 'allow')

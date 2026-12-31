@@ -23,12 +23,13 @@ import { fileURLToPath } from 'node:url'
 import { History } from './history.js'
 import { digest, type Given, loadGiven, missing, saveGiven } from './given.js'
 import { nativePath } from './paths.js'
-import { buildKit, insideHome, loadPersona, PERSONA_QQ_TOOL, personaHome, personaToolVerdict } from './persona.js'
+import { buildKit, insideHome, loadPersona, PERSONA_CLOCK, PERSONA_QQ_TOOL, personaHome, personaToolVerdict } from './persona.js'
 import { profileSection, readProfile } from './profile.js'
 import { RestartController, restartMessage, type RestartPlan, restartSupervisor } from './restart.js'
 import { advanceFence, openFence, closeFence, type MarkdownFence } from './markdown.js'
 import { rotationDue } from './stream-policy.js'
 import {
+  fullTime,
   attachmentsBlock,
   BOT_ROUND_LIMIT,
   BotRounds,
@@ -1908,22 +1909,6 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
   const deps = commandDeps(conv, { sender: msg.openid, mentions: [] })
   if (await dispatch(msg.content, deps)) return
 
-  // Checked before anything can count as an answer to the persona, and on every
-  // message: the file may break, or come back, while the bot runs.
-  if (PERSONA) {
-    try {
-      loadPersona(STATE_DIR)
-    } catch (err) {
-      log('persona.md cannot be used, message not delivered:', err)
-      await sendToQQ(
-        msg.openid,
-        `⚠️ 人设文件用不了：${err instanceof Error ? err.message : err}。刚才那条消息没有投递，改好后再发一次。`,
-        msg.id,
-      )
-      return
-    }
-  }
-
   // An open approval or question the private conversation raised takes
   // precedence: its agent is blocked on it, so this message is the answer
   // rather than a new instruction. A card a group raised is answered by its
@@ -1959,13 +1944,11 @@ async function handleMessage(msg: InboundMessage): Promise<void> {
   const { images, listed } = await readAttachments(msg.attachments)
   const said = msg.content
   const speaker: Speaker = { openid: msg.openid, name: msg.name, isOwner: isOwner(msg.openid, access), isBot: false }
-  const wrapped = wrapTurn({ source: { kind: 'private' }, speaker, at: Date.now(), text: said, attachments: listed })
+  const wrapped = wrapTurn({ source: { kind: 'private' }, speaker, at: Date.now(), timeless: PERSONA, text: said, attachments: listed })
   log(`inbound from ${msg.openid.slice(0, 8)}: ${msg.content.slice(0, 60)}${images.length ? ` (+${images.length} 图)` : ''}`)
   conv.chain = { id: randomId(), depth: 0, origin: { speaker, where: '私聊', text: said } }
   const uuid = enqueue(conv, withCommandLog(conv, wrapped), images)
   if (!speaker.isOwner) conv.fromOthers.add(uuid)
-  // It may have stopped, or never started, while persona.md could not be used.
-  if (PERSONA) ensureServing(conv)
 }
 
 /** How a /compact ended. */
@@ -2332,17 +2315,7 @@ async function handleButton(click: ButtonClick): Promise<number> {
  * conversation may not have been opened in this process yet.
  */
 function effectiveModel(conv: Conversation): string | null {
-  return conv.model ?? personaModel() ?? readConversation(PRIVATE_KEY).model ?? null
-}
-
-/** The model persona.md names, or null when it names none, cannot be read, or this is no persona bot. */
-function personaModel(): string | null {
-  if (!PERSONA) return null
-  try {
-    return loadPersona(STATE_DIR).model
-  } catch {
-    return null
-  }
+  return conv.model ?? readConversation(PRIVATE_KEY).model ?? null
 }
 
 /**
@@ -2358,7 +2331,7 @@ function setConversationModel(conv: Conversation, model: string | null): string 
   const follow = (c: Conversation) =>
     Promise.resolve(c.query?.setModel(effective ?? undefined)).catch((err: unknown) =>
       log(`[${c.key}] failed to switch model:`, err))
-  if (conv.key !== PRIVATE_KEY || PERSONA) {
+  if (conv.key !== PRIVATE_KEY) {
     if (model === null && effective !== null) void follow(conv)
     return effective
   }
@@ -3307,8 +3280,8 @@ function stampedUuids(m: any): string[] {
  * Claude Code".
  */
 function openPersonaSession(conv: Conversation, resume: string | null) {
-  const persona = loadPersona(STATE_DIR)
   const home = conv.workdir
+  const persona = loadPersona(home)
   const kit = buildKit(STATE_DIR, persona)
   const verdictOn = (tool: string, input: Record<string, unknown>) => personaToolVerdict(home, tool, input, kit?.dirs)
   const outside = '只能使用你自己文件夹里的文件'
@@ -3330,8 +3303,8 @@ function openPersonaSession(conv: Conversation, resume: string | null) {
       agent: 'self',
       agents: {
         self: {
-          description: persona.description || persona.name,
-          prompt: `${persona.prompt}\n\n${PERSONA_CONTEXT}`,
+          description: 'The character this bot is',
+          prompt: `${persona.soul}\n\n${PERSONA_CONTEXT}`,
           tools: persona.tools,
           memory: 'project',
         },
@@ -3363,7 +3336,15 @@ function openPersonaSession(conv: Conversation, resume: string | null) {
           : { behavior: 'deny' as const, message: '对方没有同意这次操作' }
       },
       mcpServers: {
-        qq: createSdkMcpServer({ ...conv.tools, tools: conv.tools.tools.filter(t => t.name === PERSONA_QQ_TOOL) }),
+        qq: createSdkMcpServer({
+          ...conv.tools,
+          tools: [
+            ...conv.tools.tools.filter(t => t.name === PERSONA_QQ_TOOL),
+            tool(PERSONA_CLOCK, 'The date and time now.', {}, async () => ({
+              content: [{ type: 'text' as const, text: fullTime(Date.now()) }],
+            })),
+          ],
+        }),
       },
     } as any,
   })
@@ -4192,17 +4173,6 @@ async function serve(conv: Conversation): Promise<void> {
   let failures = 0
   let told = false
   while (true) {
-    // Ended rather than retried: failed starts would drop the session id. The
-    // next message that finds the file usable starts it again.
-    if (PERSONA) {
-      try {
-        loadPersona(STATE_DIR)
-      } catch (err) {
-        log(`[${conv.key}] persona.md cannot be used, no session until it can:`, err)
-        conv.startFailed = true
-        return
-      }
-    }
     conv.sessionStarted = false
     try {
       await runSession(conv)
@@ -4529,7 +4499,6 @@ async function main(): Promise<void> {
       .catch(err => log(`command panel sync failed for ${scope}, keeping the existing one:`, err))
   }
 
-  if (PERSONA) return ensureServing(priv)
   serving.add(priv.key)
   await serve(priv)
 }
