@@ -24,7 +24,7 @@ import { History } from './history.js'
 import { addLoop, addOnce, cancelTimer, describeTimer, due, listTimers, QuietFilter, settle, stripQuiet, timerReply, wrapFiring } from './timers.js'
 import { digest, type Given, loadGiven, missing, saveGiven } from './given.js'
 import { nativePath } from './paths.js'
-import { buildKit, insideHome, loadPersona, PERSONA_QQ_TOOL, personaHome, personaToolVerdict } from './persona.js'
+import { buildKit, insideHome, loadMcp, loadPersona, ownSkills, PERSONA_QQ_TOOL, personaHome, personaToolVerdict } from './persona.js'
 import { profileSection, readProfile } from './profile.js'
 import { RestartController, restartMessage, type RestartPlan, restartSupervisor } from './restart.js'
 import { advanceFence, openFence, closeFence, type MarkdownFence } from './markdown.js'
@@ -885,7 +885,11 @@ class Conversation {
   }
 }
 
-/** Who sent a message: a QQ message or the wake note, another conversation's agent, or a timer of the persona's. */
+/**
+ * Who sent a message: a QQ message or the wake note, another conversation's
+ * agent, or a timer of the persona's. A task the persona left running counts as
+ * its timer: when it ends, the persona speaks unprompted or stays quiet.
+ */
 type InputKind = 'human' | 'agent' | 'timer'
 
 /** See `Conversation.chain`. `origin` is null when no QQ message began it. */
@@ -3334,7 +3338,8 @@ function openPersonaSession(conv: Conversation, resume: string | null) {
   const home = conv.workdir
   const persona = loadPersona(home)
   const kit = buildKit(STATE_DIR, persona)
-  const verdictOn = (tool: string, input: Record<string, unknown>) => personaToolVerdict(home, tool, input, kit?.dirs)
+  const mcp = loadMcp(STATE_DIR)
+  const verdictOn = (tool: string, input: Record<string, unknown>) => personaToolVerdict(home, tool, input, kit?.dirs, mcp.free)
   const outside = '只能使用你自己文件夹里的文件'
   return query({
     prompt: conv.queue as AsyncIterable<ClaudeUserMessage>,
@@ -3355,8 +3360,8 @@ function openPersonaSession(conv: Conversation, resume: string | null) {
       agents: {
         self: {
           description: 'The character this bot is',
-          prompt: `${persona.soul}\n\n${PERSONA_CONTEXT}`,
-          tools: persona.tools,
+          prompt: [persona.soul, PERSONA_CONTEXT, ownSkills(home)].filter(Boolean).join('\n\n'),
+          tools: [...persona.tools, ...Object.keys(mcp.servers).map(name => `mcp__${name}`)],
           memory: 'project',
         },
       },
@@ -3386,7 +3391,16 @@ function openPersonaSession(conv: Conversation, resume: string | null) {
           ? { behavior: 'allow' as const, updatedInput: input }
           : { behavior: 'deny' as const, message: '对方没有同意这次操作' }
       },
+      env: {
+        ...process.env,
+        // Lets an MCP server run a call as a background task; off by default in SDK sessions.
+        CLAUDE_AUTO_BACKGROUND_TASKS: '1',
+        // The same switch would move any call that runs long, and a qq_ask waits
+        // on a person. 0 is not "never" here: it turns MCP tasks off as well.
+        CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: String(24 * 60 * 60_000),
+      },
       mcpServers: {
+        ...mcp.servers,
         qq: createSdkMcpServer({
           ...conv.tools,
           tools: [
@@ -3863,7 +3877,7 @@ async function runSession(conv: Conversation): Promise<void> {
     } else if (m.type === 'system' && m.subtype === 'task_started') {
       if (!m.ambient) {
         liveTasks.add(m.task_id)
-        launchedBy.set(m.task_id, conv.silent() ? 'agent' : 'human')
+        launchedBy.set(m.task_id, PERSONA ? 'timer' : conv.silent() ? 'agent' : 'human')
       }
       if (m.task_type === 'local_agent' && !m.ambient) {
         subagents.set(m.task_id, { description: m.description, startedAt: Date.now() })

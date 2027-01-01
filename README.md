@@ -328,6 +328,16 @@ service/install.sh
   单次的最远 30 天。最多 10 个，存在 `state.db`，重启和 `/clear` 都不丢；停机或休眠时错过的，恢复后补一次。想看或取消，直接跟它说。
 - 要给它更多能力，在 `.env` 里写（逗号分隔，重启生效）：`QQ_PERSONA_EXTRA_TOOLS=Bash` 增加工具，每次调用都要你审批；
   `QQ_PERSONA_SKILLS=some-skill` 按目录名从 `~/.claude/skills/` 点名 skill，只读。
+- 角色可以自己写 skill，放在 `<状态目录>/home/skills/<名字>/SKILL.md`，比如怎么做一件事，或和你约好的规矩。你也可以直接往里放。
+  里面的命令不会执行；新增的在 `/clear` 或压缩后进入它的清单。
+- 接 MCP 服务：写在 `<状态目录>/mcp.json`，格式同 Claude Code 的 `.mcp.json`，改完 `/clear` 生效。每个服务可加 `autoAllow`，
+  `true` 表示都不弹审批，也可以列工具名；没列到的每次都要你审批。需要 OAuth 的服务，先在终端用同样的名字和网址登录一次。
+  支持 MCP 任务扩展的服务可以在后台做事，做完再叫醒角色。
+
+  ```json
+  { "mcpServers": { "notes": { "type": "http", "url": "https://example.com/mcp", "autoAllow": ["search", "read_page"] } } }
+  ```
+
 - 不理会群消息，也没有 `/mode`、`/cwd` 和群管理指令。重启便条只发给你，不告诉角色。
 - 不想让聊天内容进运行日志，在 `.env` 里写 `QQ_PRIVATE_LOGS=1`（重启生效，任何 bot 都能用）：消息和问答只记字数，文件只记类型。
 - 默认用本机的 Claude 登录；在 `.env` 里写 `ANTHROPIC_API_KEY` 则由那个 key 付费。

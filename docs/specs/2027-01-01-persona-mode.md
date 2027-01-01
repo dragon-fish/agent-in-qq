@@ -25,13 +25,19 @@
 6. 默认工具：`WebSearch`、`WebFetch`、`Read`、`Write`、`Edit`、`Glob`、`Grep`、`mcp__qq__qq_ask`，都不弹审批。`.env` 的 `QQ_PERSONA_EXTRA_TOOLS` 在此之上增加，每次调用都走审批。桥的其他 QQ 工具不注册。
    原因：权限放在角色写不到的地方，它才不能给自己加。
 7. `.env` 的 `QQ_PERSONA_SKILLS` 按目录名从 `~/.claude/skills/` 点名，对角色只读。
-   原因：skill 可以夹带命令，能写 skill 就等于能执行命令。
+   原因：Claude Code 会执行 skill 里夹带的命令，能写这种 skill 就等于能执行命令。
+   角色自己的 skill 写在 `home/skills/<名字>/SKILL.md`，不交给 Claude Code 加载：桥把各个 skill 的路径和 `description` 列进系统提示词，角色用 `Read` 读正文。里面的命令不会执行。新写的 skill 在 `/clear` 或压缩后进入列表。
 8. 主人直接编辑 `soul.md` 后，`/clear` 或会话压缩后生效。角色自己改的，它在当前对话里已经知道。
    原因：系统提示词在会话首次请求时录入快照。
 9. 群消息一律忽略。`/mode`、`/cwd` 和群管理类命令回复不支持，也不出现在帮助和指令面板里；其余命令照常。verbose 默认 `off`。
    原因：`/mode` 和 `/cwd` 会绕开第 5、6 条；记忆不区分聊天对象，进群会泄露私聊内容。
 10. 默认使用本机的 Claude 订阅登录。在 `.env` 里写 `ANTHROPIC_API_KEY` 则改用该 key 计费。
 11. 没有 `QQ_PERSONA` 的实例行为不变。
+12. MCP 服务写在 `<状态目录>/mcp.json`，格式同 Claude Code 的 `.mcp.json`，每个服务可加 `autoAllow`：`true` 表示它的工具都不弹审批，或写工具名的数组；其余工具每次弹审批。新会话时读取，格式不对就报错。
+    原因：这份文件在角色写不到的地方，理由同第 6 条。
+13. 会话打开 `CLAUDE_AUTO_BACKGROUND_TASKS`，MCP 服务可以用任务扩展（`io.modelcontextprotocol/tasks`）把一次调用放到后台。同一个开关还会把运行超过两分钟的调用转到后台，用 `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` 推到 24 小时。
+    原因：`qq_ask` 在等人回答，不能转后台；这个值设为 0 会连任务扩展一起关掉。
+    后台任务结束时唤醒角色的那一轮，按定时器唤醒处理：文字等整轮结束再发，可以用 `<quiet>` 不出声。
 
 ## 验收
 - 问它是谁，回答角色身份，不提 Claude Code。
@@ -39,5 +45,7 @@
 - 读取自己目录外的文件被拒绝，不弹审批；默认清单以外的工具弹审批。
 - 发目录外文件的 `MEDIA:` 不会送出。
 - 空白的角色会主动认识主人，聊定后把 `soul.md` 改成自己；`/clear` 后仍是这个人格。
+- 后台任务运行时能照常聊天；任务结束后角色主动说话或不出声，由定时器唤醒的那一轮发起的任务也一样。
+- 自己写的 skill 在 `/clear` 后能被想起来。
 - `/mode`、`/cwd` 不可用，群消息没有反应。
 - 主 bot 的私聊和群聊行为不变。

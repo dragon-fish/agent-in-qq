@@ -9,8 +9,14 @@
  * itself more.
  *
  * It sees only the skills named there, found by directory name in
- * `~/.claude/skills/`. They are read-only to it: a skill can carry shell
- * commands, so a character that could write one could run anything.
+ * `~/.claude/skills/`. They are read-only to it: Claude Code runs the shell
+ * commands a skill carries, so a character that could write one could run
+ * anything. The skills it writes itself, in `skills/` in its home, are never
+ * given to Claude Code for that reason: the prompt lists them and it reads them
+ * as plain files.
+ *
+ * MCP servers come from `<state dir>/mcp.json`, outside the home for the same
+ * reason as `.env`.
  *
  * Its messages carry the time. Late at night that makes it bring up sleep, and
  * telling it not to changes nothing. What stops it is the soul saying what being
@@ -18,11 +24,14 @@
  * not. That is the owner's to write, not the code's.
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 export type Persona = { soul: string; tools: string[]; skills: string[] }
+
+/** `servers` as the SDK takes them; `free` names the tools, or whole servers, called without asking the owner. */
+export type PersonaMcp = { servers: Record<string, Record<string, unknown>>; free: Set<string> }
 
 /** What a character starts from: finding out who it is comes first. Adapted from OpenClaw's SOUL.md and BOOTSTRAP.md. */
 const BLANK_SOUL = readFileSync(new URL('./soul-template.md', import.meta.url), 'utf8').trim()
@@ -59,6 +68,43 @@ export function personaGrants(env: Record<string, string | undefined>): Pick<Per
 
 export function loadPersona(home: string): Persona {
   return { soul: readSoul(home), ...personaGrants(process.env) }
+}
+
+const SERVER_RE = /^[a-z0-9-]+$/
+
+/**
+ * The servers in `mcp.json`, in the format of Claude Code's `.mcp.json` plus
+ * `autoAllow` on each: true for all of its tools, or a list of tool names.
+ */
+export function loadMcp(stateDir: string): PersonaMcp {
+  const path = join(stateDir, 'mcp.json')
+  const mcp: PersonaMcp = { servers: {}, free: new Set() }
+  if (!existsSync(path)) return mcp
+  for (const [name, entry] of Object.entries<Record<string, unknown>>(JSON.parse(readFileSync(path, 'utf8')).mcpServers)) {
+    if (!SERVER_RE.test(name) || name === 'qq') throw new Error(`mcp.json: bad server name ${name}`)
+    const { autoAllow = [], ...server } = entry
+    if (autoAllow !== true && !(Array.isArray(autoAllow) && autoAllow.every(t => typeof t === 'string'))) {
+      throw new Error(`mcp.json: autoAllow of ${name} must be true or a list of tool names`)
+    }
+    mcp.servers[name] = server
+    if (autoAllow === true) mcp.free.add(`mcp__${name}`)
+    else for (const tool of autoAllow) mcp.free.add(`mcp__${name}__${tool}`)
+  }
+  return mcp
+}
+
+/** What the prompt says of the skills the character wrote: one line each, or nothing. */
+export function ownSkills(home: string): string {
+  const dir = join(home, 'skills')
+  if (!existsSync(dir)) return ''
+  const lines = readdirSync(dir).sort().flatMap(name => {
+    const path = join(dir, name, 'SKILL.md')
+    if (!existsSync(path) || !insideHome(home, path)) return []
+    const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(readFileSync(path, 'utf8'))?.[1] ?? ''
+    const description = /^description:\s*(.+)$/m.exec(front)?.[1]?.trim() ?? '(no description)'
+    return [`- \`skills/${name}/SKILL.md\`: ${description}`]
+  })
+  return lines.length ? `The skills you have:\n\n${lines.join('\n')}` : ''
 }
 
 /** Where a skill the persona names really is, symlinks followed. */
@@ -116,15 +162,18 @@ const READ_ONLY = new Set(['Read', 'Glob', 'Grep'])
 
 /**
  * What the persona's tool call gets without anyone being asked; 'ask' goes to the
- * owner as a card. `readable` are directories outside the home it may read: its skills.
+ * owner as a card. `readable` are directories outside the home it may read: its
+ * skills. `free` is `PersonaMcp.free`.
  */
 export function personaToolVerdict(
   home: string,
   tool: string,
   input: Record<string, unknown>,
   readable: string[] = [],
+  free: ReadonlySet<string> = new Set(),
 ): 'allow' | 'deny' | 'ask' {
   if (tool === 'Skill' || tool === 'WebSearch' || tool === 'WebFetch' || OWN_TOOLS.includes(tool)) return 'allow'
+  if (free.has(tool) || free.has(tool.split('__').slice(0, 2).join('__'))) return 'allow'
   const field = FILE_TOOLS[tool]
   if (!field) return 'ask'
   const path = typeof input[field] === 'string' ? (input[field] as string) : '.'
